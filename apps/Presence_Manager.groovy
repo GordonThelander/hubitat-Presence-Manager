@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.1.1
+ * Version: 5.1.2
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -40,7 +40,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.1.1" }
+String appVersionText() { return "5.1.2" }
 
 def installed() {
     initialiseState()
@@ -295,13 +295,16 @@ String responsiveUiCssHtml() {
    position, instead of guessing a pixel width that may not fit future labels. */
 .pm-overall { display:grid; grid-template-columns:max-content 1fr; column-gap:24px; row-gap:4px; align-items:center; padding:4px 0; }
 .pm-overall-label { font-weight:bold; }
-.pm-card { border:1px solid #ddd; border-radius:8px; padding:10px; margin:10px 0; background:#fff; box-sizing:border-box; max-width:100%; overflow:hidden; }
+/* Cards paint their own white background, so they must set their own text colour too.
+   Without it the text inherits the page colour, which is near-white in Hubitat's dark
+   theme, so names and IP addresses were white on white on phones. */
+.pm-card { border:1px solid #ddd; border-radius:8px; padding:10px; margin:10px 0; background:#fff; color:#222; box-sizing:border-box; max-width:100%; overflow:hidden; }
 .pm-card-title { font-weight:bold; font-size:16px; margin-bottom:8px; }
 .pm-field { margin-top:8px; }
 .pm-label { font-weight:bold; color:#444; font-size:12px; line-height:1.25; }
 .pm-value { margin-top:2px; line-height:1.35; overflow-wrap:anywhere; word-break:break-word; white-space:normal; }
 .pm-muted { color:#777; }
-.pm-event-card { border:1px solid #ddd; border-radius:8px; padding:10px; margin:10px 0; background:#fff; box-sizing:border-box; }
+.pm-event-card { border:1px solid #ddd; border-radius:8px; padding:10px; margin:10px 0; background:#fff; color:#222; box-sizing:border-box; }
 .pm-event-time { font-weight:bold; margin-bottom:6px; }
 .pm-event-type { color:#444; font-weight:bold; margin-bottom:4px; }
 
