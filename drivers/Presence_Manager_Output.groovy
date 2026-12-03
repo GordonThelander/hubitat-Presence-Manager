@@ -1,7 +1,7 @@
 /*
  * Presence Manager Output
  * Namespace: Hubitat Integrations
- * Version: 5.2.0
+ * Version: 5.2.1
  * Release: No driver code changes. From 5.2.0 the app also uses this driver for
  * one presence device per user, labelled with the user's name.
  *

@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.2.0
+ * Version: 5.2.1
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -40,7 +40,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.2.0" }
+String appVersionText() { return "5.2.1" }
 
 def installed() {
     initialiseState()
@@ -1913,14 +1913,16 @@ void syncPersonOutputDevices() {
             if (!child) {
                 try {
                     child = addChildDevice("Hubitat Integrations", "Presence Manager Output", dni,
-                        [label: name, name: "Presence Manager Output", isComponent: false])
+                        [label: name, name: name, isComponent: false])
                     logInfo("Created presence device for ${name}")
                 } catch (Throwable t) {
                     logWarn("Could not create presence device for ${name}: ${safeMessage(t.message)}")
                     return
                 }
-            } else if (child.label != name) {
-                try { child.setLabel(name) } catch (Throwable ignored) { }
+            } else {
+                // Both the device name and the label carry the user's name.
+                if (child.label != name) { try { child.setLabel(name) } catch (Throwable ignored) { } }
+                if (child.name != name) { try { child.setName(name) } catch (Throwable ignored) { } }
             }
 
             Map row = (snapshot["person${p.index}"] instanceof Map) ? (snapshot["person${p.index}"] as Map) : [:]
