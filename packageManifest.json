@@ -1,10 +1,10 @@
 {
   "packageName": "Presence Manager",
   "author": "Gordon Thelander",
-  "version": "5.1.2",
+  "version": "5.2.0",
   "minimumHEVersion": "2.3.0",
-  "dateReleased": "2026-11-23",
-  "releaseNotes": "Presence Manager combines your phones' Hubitat mobile app presence, an optional network check per person, and optional third-party services such as Google Home or SmartThings into one reliable Home/Away status for the whole household. It is built to avoid the common problem where a single unreliable signal briefly drops out and your automations behave as though everyone had left, when other evidence clearly shows someone is still home. Track up to 10 people individually, cover visitors with Guest Mode, see hours at home per person per day over a rolling 90 days with CSV export, and check exactly which evidence produced the current decision on the built-in diagnostics page. The output drives either its own switch or an existing switch or presence device, so it plugs straight into Rule Machine and dashboards. This release fixes names and other text not showing on the phone layout when Hubitat is in dark mode.",
+  "dateReleased": "2026-12-03",
+  "releaseNotes": "Presence Manager combines your phones' Hubitat mobile app presence, an optional network check per person, and optional third-party services such as Google Home or SmartThings into one reliable Home/Away status for the whole household. It is built to avoid the common problem where a single unreliable signal briefly drops out and your automations behave as though everyone had left, when other evidence clearly shows someone is still home. Track up to 10 people individually, cover visitors with Guest Mode, see hours at home per person per day over a rolling 90 days with CSV export, and check exactly which evidence produced the current decision on the built-in diagnostics page. The output drives either its own switch or an existing switch or presence device, so it plugs straight into Rule Machine and dashboards. This release adds a presence device for each user, named after them and set from Presence Manager's combined status for that person, so rules and dashboards can act on one person arriving or leaving. The phones' own presence devices are left untouched.",
   "documentationLink": "https://github.com/GordonThelander/hubitat-Presence-Manager",
   "communityLink": "https://community.hubitat.com/",
   "apps": [

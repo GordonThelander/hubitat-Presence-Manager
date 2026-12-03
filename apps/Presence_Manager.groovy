@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.1.2
+ * Version: 5.2.0
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -40,7 +40,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.1.2" }
+String appVersionText() { return "5.2.0" }
 
 def installed() {
     initialiseState()
@@ -1231,6 +1231,7 @@ void evaluateOccupancy(String reason = "evaluation", Boolean manualSingleSweepIp
     atomicState.lastEvaluationSummary = result.summary ?: ""
     recordUserStatusChanges(result)
     recordThirdPartyStatusChanges(result)
+    syncPersonOutputDevices()
 
     if (manualOverrideActive()) {
         atomicState.pendingAction = ""
@@ -1872,6 +1873,92 @@ void setOutputReason(target, String reason) {
 
 void setOutputAttributes(target, String occupancyValue, Integer confidence, String evidence, String reason) {
     try { target.setPresenceManagerState(occupancyValue, confidence, evidence, reason, guestModeActive()) } catch (Throwable ignored) { }
+}
+
+// ---------------- Per-person presence devices ----------------
+// One child presence device per user, labelled with the user's name and set from
+// Presence Manager's own reported status for that user (Home at once, Departed
+// after the departure-report hold). These devices are outputs only: they are
+// never read back as evidence, so the app's decision can't feed itself. The
+// phone's own presence device is never written to.
+
+String personOutputDniPrefix() { return "presence-manager-person-" }
+
+// Keyed by name, not by slot number, because deleting a user shifts the slots up
+// and a slot-keyed device would silently start reporting a different person.
+// Renaming a user therefore replaces that user's device.
+String personOutputDni(String name) {
+    String slug = (name ?: "").toString().toLowerCase().replaceAll(/[^a-z0-9]+/, "-").replaceAll(/^-+|-+$/, "")
+    return personOutputDniPrefix() + (slug ?: "user")
+}
+
+void syncPersonOutputDevices() {
+    try {
+        Map snapshot = (atomicState.personStatusSnapshot ?: [:]) as Map
+        String prefix = personOutputDniPrefix()
+        Map existing = [:]
+        (getChildDevices() ?: []).each { d ->
+            String dni = d?.deviceNetworkId?.toString() ?: ""
+            if (dni.startsWith(prefix)) existing[dni] = d
+        }
+
+        Set<String> wanted = [] as Set
+        personProfiles().each { Map p ->
+            String name = (p.name ?: "").toString()
+            String dni = personOutputDni(name)
+            if (wanted.contains(dni)) dni = "${dni}-${p.index}"
+            wanted << dni
+
+            def child = existing[dni]
+            if (!child) {
+                try {
+                    child = addChildDevice("Hubitat Integrations", "Presence Manager Output", dni,
+                        [label: name, name: "Presence Manager Output", isComponent: false])
+                    logInfo("Created presence device for ${name}")
+                } catch (Throwable t) {
+                    logWarn("Could not create presence device for ${name}: ${safeMessage(t.message)}")
+                    return
+                }
+            } else if (child.label != name) {
+                try { child.setLabel(name) } catch (Throwable ignored) { }
+            }
+
+            Map row = (snapshot["person${p.index}"] instanceof Map) ? (snapshot["person${p.index}"] as Map) : [:]
+            String status = (row.reportedStatus ?: row.status ?: "").toString()
+            if (!status) return
+            Boolean home = status == "Home"
+            Integer score = 0
+            try { score = (row.score ?: 0) as Integer } catch (Throwable ignored) { score = 0 }
+
+            String wantPresence = home ? "present" : "not present"
+            String havePresence = safeCurrentValue(child, "presence")
+            // Not safeCurrentValue: its ?: turns a confidence of 0 into "", which would
+            // never match and would resend the state on every evaluation.
+            def confidenceNow = null
+            try { confidenceNow = child.currentValue("confidence") } catch (Throwable ignored) { }
+            String haveConfidence = confidenceNow == null ? "" : confidenceNow.toString()
+            if (havePresence == wantPresence && haveConfidence == score.toString()) return
+
+            String reason = home ? "Presence Manager: ${name} is Home" : "Presence Manager: ${name} has departed"
+            try {
+                child.setPresenceManagerState(home ? "occupied" : "empty", score, "Presence Manager user status", reason, false)
+            } catch (Throwable t) {
+                logWarn("Could not update presence device for ${name}: ${safeMessage(t.message)}")
+            }
+        }
+
+        existing.each { String dni, d ->
+            if (wanted.contains(dni)) return
+            try {
+                deleteChildDevice(dni)
+                logInfo("Removed presence device ${d?.displayName} (user no longer configured)")
+            } catch (Throwable t) {
+                logWarn("Could not remove presence device ${d?.displayName}: ${safeMessage(t.message)}")
+            }
+        }
+    } catch (Throwable t) {
+        logWarn("Per-person presence device sync failed: ${safeMessage(t.message)}")
+    }
 }
 
 // ---------------- Guest Mode child switch ----------------

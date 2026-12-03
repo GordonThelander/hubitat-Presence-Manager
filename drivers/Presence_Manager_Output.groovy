@@ -1,11 +1,12 @@
 /*
  * Presence Manager Output
  * Namespace: Hubitat Integrations
- * Version: 5.1.2
- * Release: No driver-specific changes this round. Version kept in step with the
- * app/manifest per this project's versioning convention.
+ * Version: 5.2.0
+ * Release: No driver code changes. From 5.2.0 the app also uses this driver for
+ * one presence device per user, labelled with the user's name.
  *
- * Child driver for the Presence Manager application main status output.
+ * Child driver for the Presence Manager application main status output, and for
+ * each user's own presence device (guestMode is always inactive on those).
  * on  = occupied / present / contact open / motion active
  * off = empty / not present / contact closed / motion inactive
  */
