@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.2
+ * Version: 5.3.3
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.2" }
+String appVersionText() { return "5.3.3" }
 
 def installed() {
     initialiseState()
@@ -1324,7 +1324,13 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
         def pingData = hubitat.helper.NetworkUtils.ping(ip, 1)
         raw = pingData?.toString() ?: ""
         Map parsed = parsePingOutcome(pingData, raw)
-        if (parsed.reachable != true && wanted > 1) {
+        // The remaining pings only when the address answered last time (5.3.3): they exist to confirm that a device which
+        // was home has really stopped answering, before it counts towards Away. An address that was already not answering
+        // (a phone that is out) gets one ping per sweep; the failure count and departure delay still decide Away as before.
+        // HAI measured 5.3.2 at 3.4 s a run, mostly unanswered pings waiting out their timeouts.
+        // Hub cost: one ping per address per sweep, except pingCount pings for an address that has just stopped answering.
+        boolean wasReachable = ((existingRow ?: [:]).lastResult ?: '') == 'reachable'
+        if (parsed.reachable != true && wanted > 1 && wasReachable) {
             pingData = hubitat.helper.NetworkUtils.ping(ip, wanted - 1)
             raw = pingData?.toString() ?: ""
             parsed = parsePingOutcome(pingData, raw)
