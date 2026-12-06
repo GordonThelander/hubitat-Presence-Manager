@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.0
+ * Version: 5.3.1
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.0" }
+String appVersionText() { return "5.3.1" }
 
 def installed() {
     initialiseState()
@@ -1214,10 +1214,47 @@ Boolean processExpiredPendingActionIfDue(String reason = "expired pending action
 
 // ---------------- IP ping ----------------
 
+// The scheduled IP check, one address per execution (5.3.1). NetworkUtils.ping blocks for every ping it sends, and an
+// address that does not answer (a sleeping phone) holds the execution for each timeout. Since 5.3.0 the app is
+// singleThreaded, so a whole sweep in one execution would hold every presence event behind it; HAI measured 7.1 s a run.
+// Now each address is pinged in its own short execution, presence events run in between, and the evaluation runs once,
+// after the last address, exactly as before. The manual dashboard refresh still sweeps in one go, because its page shows
+// the result straight away.
+// Hub cost: per execution, one address's pings plus one small state write (state.pingSweep); per sweep, one evaluation.
 @SuppressWarnings("unused")
 void runPingChecks() {
-    // Scheduled and normal automatic checks retain the configured failure threshold.
-    runPingChecksInternal(false, "IP check")
+    List<String> ips = allConfiguredIps()
+    if (!ips) { runPingChecksInternal(false, "IP check"); return }
+    state.lastPingStarted = timestamp()
+    // Holds off ensurePingScheduleNotStuck while the sweep runs: allow each address its full timeout.
+    state.nextPingDueMs = now() + 60000L + (ips.size() * pingCountValue() * 5000L)
+    state.pingSweep = [ips: ips, i: 0, status: [:]]
+    runPingStep()
+}
+
+// One address of the scheduled sweep; the next is a separate execution so other events can run in between.
+@SuppressWarnings("unused")
+void runPingStep() {
+    Map sweep = state.pingSweep instanceof Map ? (Map) state.pingSweep : null
+    if (sweep == null) return
+    List ips = (List) (sweep.ips ?: [])
+    int i = (sweep.i ?: 0) as int
+    Map had = (state.ipStatus ?: [:]) as Map
+    Map done = new LinkedHashMap((Map) (sweep.status ?: [:]))
+    if (i < ips.size()) {
+        String ip = ips[i] as String
+        done[ip] = pingIpAddress(ip, (had[ip] ?: [:]) as Map)
+        i++
+    }
+    if (i < ips.size()) {
+        state.pingSweep = [ips: ips, i: i, status: done]
+        runInMillis(200, "runPingStep", [overwrite: true])
+        return
+    }
+    state.remove("pingSweep")
+    state.ipStatus = done
+    evaluateOccupancy("IP check", false)
+    scheduleNextPing()
 }
 
 void runManualDashboardRefresh() {
