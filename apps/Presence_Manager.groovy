@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.1
+ * Version: 5.3.2
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.1" }
+String appVersionText() { return "5.3.2" }
 
 def installed() {
     initialiseState()
@@ -1316,10 +1316,19 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
     Integer averageMs = null
 
     try {
-        def pingData = hubitat.helper.NetworkUtils.ping(ip, pingCountValue())
+        // One ping first (5.3.2). Any reply means reachable, whatever the count, so a device that answers is settled by one
+        // ping; only one that does not answer gets the remaining pings. Same verdict as before, but a reachable phone
+        // costs one round trip instead of pingCount pings about a second apart (HAI measured 2.5 s a run after 5.3.1).
+        // Hub cost: one ping per reachable address per sweep; unchanged for an address that does not answer.
+        Integer wanted = pingCountValue()
+        def pingData = hubitat.helper.NetworkUtils.ping(ip, 1)
         raw = pingData?.toString() ?: ""
-
         Map parsed = parsePingOutcome(pingData, raw)
+        if (parsed.reachable != true && wanted > 1) {
+            pingData = hubitat.helper.NetworkUtils.ping(ip, wanted - 1)
+            raw = pingData?.toString() ?: ""
+            parsed = parsePingOutcome(pingData, raw)
+        }
         reachable = parsed.reachable == true
         packetLoss = (parsed.packetLoss ?: "").toString()
         packetsReceived = parsed.packetsReceived instanceof Integer ? parsed.packetsReceived as Integer : null
