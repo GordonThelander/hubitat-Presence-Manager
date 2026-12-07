@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.3
+ * Version: 5.3.4
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.3" }
+String appVersionText() { return "5.3.4" }
 
 def installed() {
     initialiseState()
@@ -694,6 +694,8 @@ def peoplePage(params = null) {
 
 void initialize(Boolean fromDeferredSetup = false) {
     initialiseState()
+    // unschedule() ran before this, so any departure confirmation in flight has lost its schedule; drop it.
+    state.remove("departureConfirm")
 
     // Do not automatically create the application main status child switch.
     // It is a deliberate stage-gate selected/created by the user first.
@@ -1027,6 +1029,7 @@ void genericEvidenceHandler(evt) {
     updateEvidenceTime(evt?.device, evt?.name)
     state.lastEvidenceEvent = "${timestamp()} - ${evt?.device?.displayName ?: 'device'} ${evt?.name ?: 'attribute'}=${evt?.value ?: ''}"
     logDebug("Evidence event: ${evt?.device?.displayName} ${evt?.name}=${evt?.value}")
+    if (evt?.name == "presence") departureConfirmOnPresenceEvent(evt?.device, (evt?.value ?: "").toString())
     evaluateOccupancy("evidence event: ${evt?.device?.displayName} ${evt?.value}")
 }
 
@@ -1244,6 +1247,7 @@ void runPingStep() {
     if (i < ips.size()) {
         String ip = ips[i] as String
         done[ip] = pingIpAddress(ip, (had[ip] ?: [:]) as Map)
+        if (((Map) done[ip]).lastReachable == true) cancelDepartureConfirmForIp(ip, "answered the scheduled IP check")
         i++
     }
     if (i < ips.size()) {
@@ -1252,6 +1256,13 @@ void runPingStep() {
         return
     }
     state.remove("pingSweep")
+    // A departure confirmation (5.3.4) may have pinged an address after this sweep did; keep the newer row.
+    Map current = (state.ipStatus ?: [:]) as Map
+    done.keySet().toList().each { k ->
+        Map c = current[k] instanceof Map ? (Map) current[k] : null
+        Map d = done[k] instanceof Map ? (Map) done[k] : null
+        if (c && d && longValue(c.lastCheckedMs, 0L) > longValue(d.lastCheckedMs, 0L)) done[k] = c
+    }
     state.ipStatus = done
     evaluateOccupancy("IP check", false)
     scheduleNextPing()
@@ -1285,6 +1296,7 @@ void runPingChecksInternal(Boolean manualSingleSweepIp, String reason) {
     ips.each { String ip ->
         Map row = pingIpAddress(ip, (status[ip] ?: [:]) as Map)
         newStatus[ip] = row
+        if (row.lastReachable == true) cancelDepartureConfirmForIp(ip, "answered the IP check")
     }
 
     state.ipStatus = newStatus
@@ -1305,7 +1317,9 @@ Boolean manualDashboardSnapshotActive() {
 }
 
 // Hub cost: no state access; the caller stores the returned row.
-Map pingIpAddress(String ip, Map existingRow = [:]) {
+// fullCount (5.3.4, departure confirmation): send the remaining pings after an unanswered first one even when the
+// address was not answering last time.
+Map pingIpAddress(String ip, Map existingRow = [:], Boolean fullCount = false) {
     Map row = (existingRow ?: [:]) as Map
     Boolean reachable = false
     String packetLoss = ""
@@ -1330,7 +1344,7 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
         // HAI measured 5.3.2 at 3.4 s a run, mostly unanswered pings waiting out their timeouts.
         // Hub cost: one ping per address per sweep, except pingCount pings for an address that has just stopped answering.
         boolean wasReachable = ((existingRow ?: [:]).lastResult ?: '') == 'reachable'
-        if (parsed.reachable != true && wanted > 1 && wasReachable) {
+        if (parsed.reachable != true && wanted > 1 && (wasReachable || fullCount == true)) {
             pingData = hubitat.helper.NetworkUtils.ping(ip, wanted - 1)
             raw = pingData?.toString() ?: ""
             parsed = parsePingOutcome(pingData, raw)
@@ -1387,6 +1401,184 @@ void scheduleNextPing() {
     runIn(seconds, "runPingChecks", [overwrite: true])
 }
 
+// ---------------- Departure confirmation (5.3.4) ----------------
+// "The app could be wrong. A ping is a very discrete second guess." When a person's phone-app presence device reports
+// 'not present' while their network evidence still says home, the phone is pinged three times over two minutes
+// (at about 1 s, 61 s and 121 s, full pingCount each) before the departure is believed. Until then the person's IP
+// evidence counts as home. Any answer ends it (person stays home); three misses end it and the normal logic decides,
+// with the departure delay applying as before. A 'present' from the phone app, or the address answering a normal
+// sweep, cancels it. People without an IP are unchanged.
+// State: state.departureConfirm = ["<person index>": [u: pending-until ms, n: attempts done]], written with the rest of
+// the execution's state. One schedule name, departureConfirmStep, with overwrite: each step re-arms it for the
+// earliest attempt still due, so several people can be confirmed at once on that one name.
+// Log lines only (not Activity Report rows), so the history does not grow with each check.
+// Hub cost: per departure event, up to 3 short executions, each one person's address(es) at pingCount pings
+// (about 9 s worst case in total), plus one evaluation at the end. No periodic schedule.
+
+Long departureConfirmWindowMs() { return 180000L }
+Long departureConfirmSpacingMs() { return 60000L }
+Integer departureConfirmAttempts() { return 3 }
+
+Map departureConfirmMap() {
+    return state.departureConfirm instanceof Map ? new LinkedHashMap((Map) state.departureConfirm) : [:]
+}
+
+void storeDepartureConfirmMap(Map m) {
+    if (m) state.departureConfirm = m
+    else {
+        state.remove("departureConfirm")
+        unschedule("departureConfirmStep")
+    }
+}
+
+Boolean departureConfirmActive(Integer index) {
+    if (index == null || !(state.departureConfirm instanceof Map)) return false
+    def e = ((Map) state.departureConfirm)[index.toString()]
+    return (e instanceof Map) && longValue(((Map) e).u, 0L) >= now()
+}
+
+// When the next attempt for an entry is due: start + 1 s + 60 s per attempt already made.
+Long departureConfirmNextDueMs(Map e) {
+    Long start = longValue(e.u, 0L) - departureConfirmWindowMs()
+    Integer n = (e.n ?: 0) as Integer
+    return start + 1000L + (n * departureConfirmSpacingMs())
+}
+
+// Persons (indexes) whose saved presence devices include this device.
+List<Integer> personIndexesForPresenceDevice(dev) {
+    List<Integer> found = []
+    if (!dev) return found
+    String devId = dev.id?.toString()
+    Integer count = personCountValue()
+    for (int i = 1; i <= count; i++) {
+        if (!personCreatedValue(i)) continue
+        if (asList(settings["presenceDevices${i}"]).any { it?.id?.toString() == devId }) found << i
+    }
+    return found
+}
+
+// Called from genericEvidenceHandler for presence events, before the evaluation.
+void departureConfirmOnPresenceEvent(dev, String value) {
+    if (!(value in ["present", "not present"])) return
+    List<Integer> owners = personIndexesForPresenceDevice(dev)
+    if (!owners) return
+    Map m = departureConfirmMap()
+    Boolean changed = false
+    Boolean started = false
+    Map ipStatus = (state.ipStatus ?: [:]) as Map
+    owners.each { Integer idx ->
+        String key = idx.toString()
+        if (value == "present") {
+            if (m.containsKey(key)) {
+                m.remove(key)
+                changed = true
+                logInfo("Departure check: ${personDisplayNameForIndex(idx)}: phone app says present again; departure check cancelled")
+            }
+            return
+        }
+        if (m.containsKey(key) && departureConfirmActive(idx)) return
+        List<String> ips = configuredIpsForPerson(idx)
+        if (!ips) return
+        // Only a person the network currently counts as home needs the second guess; one already not answering
+        // gets no confirmation, so it can never make an absent person look present.
+        if (!ips.any { String ip -> ipIsReachableAndFresh((ipStatus[ip] ?: null) as Map) }) return
+        m[key] = [u: now() + departureConfirmWindowMs(), n: 0]
+        changed = true
+        started = true
+        logInfo("Departure check: ${personDisplayNameForIndex(idx)}: phone app says not present; checking the phone on the network before believing it")
+    }
+    if (!changed) return
+    storeDepartureConfirmMap(m)
+    if (started) runIn(1, "departureConfirmStep", [overwrite: true])
+}
+
+// One attempt for the person whose attempt is due first; then re-arms for the next due attempt.
+@SuppressWarnings("unused")
+void departureConfirmStep() {
+    Map m = departureConfirmMap()
+    if (!m) return
+    String key = null
+    Long due = Long.MAX_VALUE
+    m.each { k, e ->
+        if (e instanceof Map) {
+            Long d = departureConfirmNextDueMs((Map) e)
+            if (d < due) { due = d; key = k.toString() }
+        }
+    }
+    if (key == null) { storeDepartureConfirmMap([:]); return }
+    if (due > now() + 1000L) { scheduleDepartureConfirmStep(m); return }
+
+    Integer idx = key as Integer
+    String name = personDisplayNameForIndex(idx)
+    List<String> ips = configuredIpsForPerson(idx)
+    Map ipStatus = (state.ipStatus ?: [:]) as Map
+    Boolean answered = false
+    for (String ip : ips) {
+        Map row = pingIpAddress(ip, (ipStatus[ip] ?: [:]) as Map, true)
+        ipStatus[ip] = row
+        if (row.lastReachable == true) { answered = true; break }
+    }
+    state.ipStatus = ipStatus
+    Map e = (Map) m[key]
+    Integer n = ((e.n ?: 0) as Integer) + 1
+
+    if (answered || !ips) {
+        m.remove(key)
+        storeDepartureConfirmMap(m)
+        if (ips) logInfo("Departure check: ${name}: phone answered on the network (attempt ${n}); staying home")
+        scheduleDepartureConfirmStep(m)
+        evaluateOccupancy("departure check: ${name} answered")
+        return
+    }
+    if (n >= departureConfirmAttempts()) {
+        m.remove(key)
+        storeDepartureConfirmMap(m)
+        logInfo("Departure check: ${name}: phone did not answer ${n} network checks; departure goes ahead under the normal delay")
+        scheduleDepartureConfirmStep(m)
+        evaluateOccupancy("departure check: ${name} not answering")
+        return
+    }
+    m[key] = [u: e.u, n: n]
+    storeDepartureConfirmMap(m)
+    scheduleDepartureConfirmStep(m)
+}
+
+void scheduleDepartureConfirmStep(Map m) {
+    if (!m) return
+    Long due = Long.MAX_VALUE
+    m.each { k, e -> if (e instanceof Map) due = Math.min(due, departureConfirmNextDueMs((Map) e)) }
+    if (due == Long.MAX_VALUE) return
+    Integer seconds = Math.max(1, Math.ceil(((due - now()) as Double) / 1000D) as Integer)
+    runIn(seconds, "departureConfirmStep", [overwrite: true])
+}
+
+// A normal check reached the address: cancel the confirmation of every person who has it.
+void cancelDepartureConfirmForIp(String ip, String why) {
+    if (!(state.departureConfirm instanceof Map)) return
+    Map m = departureConfirmMap()
+    Boolean changed = false
+    m.keySet().toList().each { k ->
+        Integer idx = k as Integer
+        if (ip in configuredIpsForPerson(idx)) {
+            m.remove(k)
+            changed = true
+            logInfo("Departure check: ${personDisplayNameForIndex(idx)}: phone ${why}; departure check cancelled")
+        }
+    }
+    if (changed) storeDepartureConfirmMap(m)
+}
+
+// Safety net if a step never fires: past its pending-until time an entry no longer holds the IP evidence; drop it.
+void pruneExpiredDepartureConfirms() {
+    if (!(state.departureConfirm instanceof Map)) return
+    Map m = departureConfirmMap()
+    Long nowMs = now()
+    List expired = m.findAll { k, e -> !(e instanceof Map) || longValue(((Map) e).u, 0L) < nowMs }.collect { it.key }
+    if (!expired) return
+    expired.each { m.remove(it) }
+    storeDepartureConfirmMap(m)
+}
+
 // ---------------- Decision engine ----------------
 
 // The decision engine, run for every evidence event, ping sweep and watchdog tick.
@@ -1397,6 +1589,7 @@ void evaluateOccupancy(String reason = "evaluation", Boolean manualSingleSweepIp
     initialiseState()
 
     if (processExpiredPendingActionIfDue("before ${reason}")) return
+    pruneExpiredDepartureConfirms()
 
     Map result = evaluateAllEvidence(manualSingleSweepIp == true)
     state.lastEvaluation = timestamp()
@@ -1558,6 +1751,12 @@ Map evaluatePerson(Map profile, Boolean manualSingleSweepIp = false) {
         } else if (row?.lastReachable == true) {
             ignored << "${ip}=reachable stale"
         }
+    }
+    // While a departure confirmation runs for this person (5.3.4), the phone app has said they left but the
+    // network has not yet been asked; their IP evidence keeps counting as home until the confirmation ends.
+    if (!ipReachable && profile.ips && departureConfirmActive(profile.index as Integer)) {
+        ipReachable = true
+        evidence << "${(profile.ips as List)[0]}=confirming departure"
     }
     if (ipReachable) score += weightIp()
 
