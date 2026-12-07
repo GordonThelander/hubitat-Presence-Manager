@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.3
+ * Version: 5.3.4
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.3" }
+String appVersionText() { return "5.3.4" }
 
 def installed() {
     initialiseState()
@@ -1025,6 +1025,7 @@ void externalOutputStateChanged(String occupancyState, String reason) {
 // (before 5.3.0, about 40 whole-state atomicState round trips per event).
 void genericEvidenceHandler(evt) {
     updateEvidenceTime(evt?.device, evt?.name)
+    if (evt?.name == "presence") resetPingBackoffForDevice(evt?.device)
     state.lastEvidenceEvent = "${timestamp()} - ${evt?.device?.displayName ?: 'device'} ${evt?.name ?: 'attribute'}=${evt?.value ?: ''}"
     logDebug("Evidence event: ${evt?.device?.displayName} ${evt?.name}=${evt?.value}")
     evaluateOccupancy("evidence event: ${evt?.device?.displayName} ${evt?.value}")
@@ -1241,6 +1242,14 @@ void runPingStep() {
     int i = (sweep.i ?: 0) as int
     Map had = (state.ipStatus ?: [:]) as Map
     Map done = new LinkedHashMap((Map) (sweep.status ?: [:]))
+    // Addresses in back-off are passed over in this same execution, without a ping (5.3.4).
+    while (i < ips.size() && pingBackoffSkips((had[ips[i] as String] ?: [:]) as Map)) {
+        String ip = ips[i] as String
+        Map row = new LinkedHashMap((Map) had[ip])
+        row.backoffSkips = ((row.backoffSkips ?: 0) as Integer) + 1
+        done[ip] = row
+        i++
+    }
     if (i < ips.size()) {
         String ip = ips[i] as String
         done[ip] = pingIpAddress(ip, (had[ip] ?: [:]) as Map)
@@ -1360,6 +1369,7 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
     // The raw ping text is no longer kept on the row (5.3.0): nothing reads it, and it
     // rode on every state load. It is still in the debug log line below.
     row.remove("raw")
+    row.backoffSkips = 0
 
     if (reachable) {
         row.failureCount = 0
@@ -1372,6 +1382,63 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
 
     logDebug("Ping ${ip}: result=${row.lastResult}, rx=${packetsReceived}, tx=${packetsTransmitted}, loss=${packetLoss ?: 'unknown'}, avgMs=${averageMs}, failures=${row.failureCount}, error=${errorText}, raw=${raw}")
     return row
+}
+
+// Back-off for an address that has not answered for a long time (5.3.4). HAI measured 5.3.3 at about 2 s a run, mostly
+// one unanswered ping per away phone per sweep. Once an address has missed enough consecutive pings to span at least
+// 15 minutes (and at least 3, and at least the IP failure threshold, so it already counts as away), it is pinged only on
+// every k-th sweep, k chosen so the gap between its pings stays within 5 minutes: 30 s checks -> every 10th sweep,
+// 1 min -> 5th, 2 min -> 2nd (4 min gap), 5 or 10 min -> every sweep (no change). So a phone that comes home is still
+// pinged within 5 minutes, or one check interval if that is longer, exactly as before at 5 or 10 minutes.
+// Any answer resets it (pingIpAddress clears the counter and the failure count), and a change of that person's mobile
+// presence device makes the next sweep ping the address (resetPingBackoffForDevice).
+// Hub cost: one small counter per address in state.ipStatus; no extra reads, writes or schedules per event or sweep.
+Integer pingBackoffMaxGapSeconds() { return 300 }
+
+Integer pingBackoffEvery() {
+    return Math.max(1, (int) (pingBackoffMaxGapSeconds() / Math.max(1, pingIntervalValue())))
+}
+
+Integer pingBackoffMinMisses() {
+    int bySpan = (int) Math.ceil(900.0d / Math.max(1, pingIntervalValue()))
+    return Math.max(3, Math.max(bySpan, ipFailureThresholdValue()))
+}
+
+// True when the scheduled sweep should pass over this address this time.
+Boolean pingBackoffSkips(Map row) {
+    if (!row || row.lastReachable == true) return false
+    Integer every = pingBackoffEvery()
+    if (every <= 1) return false
+    if (((row.failureCount ?: 0) as Integer) < pingBackoffMinMisses()) return false
+    return ((row.backoffSkips ?: 0) as Integer) < every - 1
+}
+
+// A mobile presence change for a person: the next scheduled sweep pings that person's address, whatever its back-off.
+// Hub cost: only for presence events; walks the configured people (as every evaluation already does) and touches the
+// in-memory rows of that person's address, saved with the execution's single state write.
+void resetPingBackoffForDevice(dev) {
+    if (dev == null || pingBackoffEvery() <= 1) return
+    String devId = dev.id?.toString()
+    Map status = (state.ipStatus ?: [:]) as Map
+    Map sweep = state.pingSweep instanceof Map ? (Map) state.pingSweep : null
+    Map sweepStatus = sweep?.status instanceof Map ? (Map) sweep.status : null
+    boolean changed = false
+    personProfiles().each { Map p ->
+        if (!((p.presenceDevices ?: []).any { it?.id?.toString() == devId })) return
+        (p.ips ?: []).each { String ip ->
+            [status, sweepStatus].each { Map m ->
+                Map row = m ? m[ip] as Map : null
+                if (row && ((row.backoffSkips ?: 0) as Integer) < pingBackoffEvery()) {
+                    row.backoffSkips = pingBackoffEvery()
+                    changed = true
+                }
+            }
+        }
+    }
+    if (changed) {
+        state.ipStatus = status
+        if (sweepStatus != null) state.pingSweep = sweep
+    }
 }
 
 void scheduleNextPing() {
