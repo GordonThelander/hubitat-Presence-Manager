@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.2.1
+ * Version: 5.3.4
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -25,7 +25,13 @@ definition(
     iconUrl: "https://raw.githubusercontent.com/hubitat/HubitatPublic/master/resources/icons/blank.png",
     iconX2Url: "https://raw.githubusercontent.com/hubitat/HubitatPublic/master/resources/icons/blank.png",
     singleInstance: true,
-    installOnOpen: true
+    installOnOpen: true,
+    // Executions are queued one at a time, so plain `state` (loaded once at the start
+    // of an execution, written once at its end) is safe and no handler can lose another's
+    // update. Before 5.3.0 the app used atomicState everywhere: every touch re-read or
+    // re-wrote the whole state map, about 40 round trips per presence event. Presence
+    // events are low rate, so queuing them behind each other costs nothing that matters.
+    singleThreaded: true
 )
 
 preferences {
@@ -40,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.2.1" }
+String appVersionText() { return "5.3.4" }
 
 def installed() {
     initialiseState()
@@ -63,7 +69,7 @@ def appButtonHandler(String btn) {
     if (btn == "createChildBtn") {
         createOrUpdateOutputChild()
         if (masterPresenceStatusConfigured()) {
-            atomicState.masterSetupMessage = "Application switch configuration has been updated."
+            state.masterSetupMessage = "Application switch configuration has been updated."
             addHistory("configuration", "Application switch configuration created / updated")
             schedulePostMasterSetup()
         }
@@ -71,9 +77,9 @@ def appButtonHandler(String btn) {
     }
 
     if (!masterPresenceStatusConfigured()) {
-        atomicState.lastDecision = "Blocked - configure the application main status switch first"
-        addHistory("blocked", atomicState.lastDecision)
-        logWarn(atomicState.lastDecision)
+        state.lastDecision = "Blocked - configure the application main status switch first"
+        addHistory("blocked", state.lastDecision)
+        logWarn(state.lastDecision)
         return
     }
 
@@ -688,13 +694,15 @@ def peoplePage(params = null) {
 
 void initialize(Boolean fromDeferredSetup = false) {
     initialiseState()
+    // unschedule() ran before this, so any departure confirmation in flight has lost its schedule; drop it.
+    state.remove("departureConfirm")
 
     // Do not automatically create the application main status child switch.
     // It is a deliberate stage-gate selected/created by the user first.
     if (!masterPresenceStatusConfigured()) {
-        atomicState.lastDecision = "Waiting for the application main status switch to be created or assigned"
-        atomicState.lastPingScheduled = "Blocked until the application main status switch is configured"
-        logInfo(atomicState.lastDecision)
+        state.lastDecision = "Waiting for the application main status switch to be created or assigned"
+        state.lastPingScheduled = "Blocked until the application main status switch is configured"
+        logInfo(state.lastDecision)
         return
     }
 
@@ -718,21 +726,21 @@ void initialize(Boolean fromDeferredSetup = false) {
     if (debugLogging) runIn(1800, "disableDebugLogging", [overwrite: true])
 
     if (allConfiguredIps()) {
-        atomicState.lastPingScheduled = "First IP check scheduled at ${timestamp()}"
+        state.lastPingScheduled = "First IP check scheduled at ${timestamp()}"
         // Also set nextPingDueMs here, not just in scheduleNextPing() - this is the
         // very first ping kickoff after (re)initialise, and it bypasses
         // scheduleNextPing() entirely. Without this, ensurePingScheduleNotStuck()
         // has nothing to compare against and can't tell if this initial runIn call
         // itself gets dropped, only drops that happen after at least one successful
         // ping cycle has already run.
-        atomicState.nextPingDueMs = now() + 2000L
+        state.nextPingDueMs = now() + 2000L
         runIn(2, "runPingChecks", [overwrite: true])
     } else {
-        atomicState.lastPingScheduled = "No IP addresses configured"
-        atomicState.nextPingDueMs = 0L
+        state.lastPingScheduled = "No IP addresses configured"
+        state.nextPingDueMs = 0L
     }
 
-    Long until = (atomicState.guestModeUntil ?: 0L) as Long
+    Long until = (state.guestModeUntil ?: 0L) as Long
     if (until > now()) {
         Integer seconds = Math.max(1, Math.round((until - now()) / 1000.0) as Integer)
         runIn(seconds, "expireGuestMode", [overwrite: true])
@@ -766,9 +774,9 @@ void subscribeEvidenceDevices() {
         seedEvidenceTime(gm, "switch")
     }
 
-    atomicState.presenceSubscriptionSummary = presenceDevices ? presenceDevices.collect { it?.displayName ?: it?.id ?: "presence device" }.join(", ") : "none"
-    atomicState.switchSubscriptionSummary = switchDevices ? switchDevices.collect { it?.displayName ?: it?.id ?: "switch device" }.join(", ") : "none"
-    atomicState.lastSubscriptionRefresh = timestamp()
+    state.presenceSubscriptionSummary = presenceDevices ? presenceDevices.collect { it?.displayName ?: it?.id ?: "presence device" }.join(", ") : "none"
+    state.switchSubscriptionSummary = switchDevices ? switchDevices.collect { it?.displayName ?: it?.id ?: "switch device" }.join(", ") : "none"
+    state.lastSubscriptionRefresh = timestamp()
 }
 
 @SuppressWarnings("unused")
@@ -781,7 +789,7 @@ void refreshEvidenceSubscriptions() {
 
 void schedulePostMasterSetup() {
     if (!masterPresenceStatusConfigured()) return
-    atomicState.masterSetupPending = true
+    state.masterSetupPending = true
     runIn(1, "postMasterPresenceStatusSetup", [overwrite: true])
 }
 
@@ -790,7 +798,7 @@ void postMasterPresenceStatusSetup() {
     if (!masterPresenceStatusConfigured()) return
 
     createOrUpdateGuestModeChildSwitch()
-    atomicState.masterSetupPending = false
+    state.masterSetupPending = false
     addHistory("configuration", "Deferred application switch setup completed")
 
     unsubscribe()
@@ -798,69 +806,134 @@ void postMasterPresenceStatusSetup() {
     initialize(true)
 }
 
-// Bump this when adding a new atomicState field to initialiseState() below, so
+// Bump this when adding a new state field to initialiseState() below, so
 // existing installs re-run the sweep once and pick the new field up instead of
 // skipping it forever on the guard.
 Integer stateInitVersion() { return 1 }
 
-// Guarded because every line below is "if null, set a default" - once set, none of
-// them can revert to null, so re-running the whole 39-field sweep on every single
-// evaluateOccupancy() call was pure cost for no benefit. atomicState reads hit
-// storage directly on every access (unlike state, which is cached per execution),
-// and this function sits at the top of the hottest path in the app, so those 39
-// reads were the single largest contributor to its CPU footprint on the hub.
-// The guard lives in atomicState rather than state deliberately: it's guarding
-// atomicState fields, so keeping both in the same store means they can't diverge
-// if one is ever cleared without the other. Costs one read instead of 39.
+// Sets a default for any state field that is still null. Guarded so the sweep runs
+// once per install (and once more after stateInitVersion() is bumped), not on every
+// evaluateOccupancy() call - once set, none of these fields can revert to null.
+// Hub cost: with singleThreaded and plain state this reads the already-loaded state
+// map in memory; it writes nothing after the first run. Before 5.3.0 each field was
+// an atomicState round trip of the whole state map.
 void initialiseState() {
-    if (atomicState.stateInitVersion == stateInitVersion()) {
+    migrateStateStore()
+    if (state.stateInitVersion == stateInitVersion()) {
         initialisePersonCreationState()
         initialisePersonEditingState()
         return
     }
 
-    if (atomicState.ipStatus == null) atomicState.ipStatus = [:]
-    if (atomicState.evidenceTimes == null) atomicState.evidenceTimes = [:]
-    if (atomicState.currentOccupancy == null) atomicState.currentOccupancy = "unknown"
-    if (atomicState.currentConfidence == null) atomicState.currentConfidence = 0
-    if (atomicState.pendingAction == null) atomicState.pendingAction = ""
-    if (atomicState.pendingDueMs == null) atomicState.pendingDueMs = 0L
-    if (atomicState.pendingReason == null) atomicState.pendingReason = ""
-    if (atomicState.pendingConfidence == null) atomicState.pendingConfidence = 0
-    if (atomicState.pendingEvidence == null) atomicState.pendingEvidence = ""
-    if (atomicState.lastDecision == null) atomicState.lastDecision = "No decision yet"
-    if (atomicState.lastEvaluation == null) atomicState.lastEvaluation = ""
-    if (atomicState.lastEvaluationSummary == null) atomicState.lastEvaluationSummary = ""
-    if (atomicState.lastChanged == null) atomicState.lastChanged = ""
-    if (atomicState.lastIpValidation == null) atomicState.lastIpValidation = ""
-    if (atomicState.lastPingStarted == null) atomicState.lastPingStarted = ""
-    if (atomicState.lastPingScheduled == null) atomicState.lastPingScheduled = ""
-    if (atomicState.guestModeUntil == null) atomicState.guestModeUntil = 0L
-    if (atomicState.guestModeUntilText == null) atomicState.guestModeUntilText = ""
-    if (atomicState.manualOverride == null) atomicState.manualOverride = ""
-    if (atomicState.manualOverrideText == null) atomicState.manualOverrideText = ""
-    if (atomicState.history == null) atomicState.history = []
-    if (atomicState.personStatusSnapshot == null) atomicState.personStatusSnapshot = [:]
-    if (atomicState.suppressNextGuestSwitchReportUntil == null) atomicState.suppressNextGuestSwitchReportUntil = 0L
-    if (atomicState.suppressNextOutputReportUntil == null) atomicState.suppressNextOutputReportUntil = 0L
-    if (atomicState.lastNotifiedOverallState == null) atomicState.lastNotifiedOverallState = ""
-    if (atomicState.lastNotificationAttemptText == null) atomicState.lastNotificationAttemptText = ""
-    if (atomicState.lastNotificationAttemptTime == null) atomicState.lastNotificationAttemptTime = ""
-    if (atomicState.lastNotificationAttemptDevices == null) atomicState.lastNotificationAttemptDevices = 0
-    if (atomicState.lastNotificationAcceptedCount == null) atomicState.lastNotificationAcceptedCount = 0
-    if (atomicState.lastNotificationFailure == null) atomicState.lastNotificationFailure = ""
-    if (atomicState.lastOverallCommittedState == null) atomicState.lastOverallCommittedState = ""
-    if (atomicState.lastEvidenceEvent == null) atomicState.lastEvidenceEvent = ""
-    if (atomicState.lastSubscriptionRefresh == null) atomicState.lastSubscriptionRefresh = ""
-    if (atomicState.presenceSubscriptionSummary == null) atomicState.presenceSubscriptionSummary = "none"
-    if (atomicState.switchSubscriptionSummary == null) atomicState.switchSubscriptionSummary = "none"
-    if (atomicState.pendingScheduleStatus == null) atomicState.pendingScheduleStatus = ""
-    if (atomicState.approximateAddress == null) atomicState.approximateAddress = ""
-    if (atomicState.approximateAddressStatus == null) atomicState.approximateAddressStatus = ""
-    if (atomicState.nextPingDueMs == null) atomicState.nextPingDueMs = 0L
+    if (state.ipStatus == null) state.ipStatus = [:]
+    if (state.evidenceTimes == null) state.evidenceTimes = [:]
+    if (state.currentOccupancy == null) state.currentOccupancy = "unknown"
+    if (state.currentConfidence == null) state.currentConfidence = 0
+    if (state.pendingAction == null) state.pendingAction = ""
+    if (state.pendingDueMs == null) state.pendingDueMs = 0L
+    if (state.pendingReason == null) state.pendingReason = ""
+    if (state.pendingConfidence == null) state.pendingConfidence = 0
+    if (state.pendingEvidence == null) state.pendingEvidence = ""
+    if (state.lastDecision == null) state.lastDecision = "No decision yet"
+    if (state.lastEvaluation == null) state.lastEvaluation = ""
+    if (state.lastEvaluationSummary == null) state.lastEvaluationSummary = ""
+    if (state.lastChanged == null) state.lastChanged = ""
+    if (state.lastIpValidation == null) state.lastIpValidation = ""
+    if (state.lastPingStarted == null) state.lastPingStarted = ""
+    if (state.lastPingScheduled == null) state.lastPingScheduled = ""
+    if (state.guestModeUntil == null) state.guestModeUntil = 0L
+    if (state.guestModeUntilText == null) state.guestModeUntilText = ""
+    if (state.manualOverride == null) state.manualOverride = ""
+    if (state.manualOverrideText == null) state.manualOverrideText = ""
+    if (state.historyLog == null) state.historyLog = []
+    if (state.personStatusSnapshot == null) state.personStatusSnapshot = [:]
+    if (state.suppressNextGuestSwitchReportUntil == null) state.suppressNextGuestSwitchReportUntil = 0L
+    if (state.suppressNextOutputReportUntil == null) state.suppressNextOutputReportUntil = 0L
+    if (state.lastNotifiedOverallState == null) state.lastNotifiedOverallState = ""
+    if (state.lastNotificationAttemptText == null) state.lastNotificationAttemptText = ""
+    if (state.lastNotificationAttemptTime == null) state.lastNotificationAttemptTime = ""
+    if (state.lastNotificationAttemptDevices == null) state.lastNotificationAttemptDevices = 0
+    if (state.lastNotificationAcceptedCount == null) state.lastNotificationAcceptedCount = 0
+    if (state.lastNotificationFailure == null) state.lastNotificationFailure = ""
+    if (state.lastOverallCommittedState == null) state.lastOverallCommittedState = ""
+    if (state.lastEvidenceEvent == null) state.lastEvidenceEvent = ""
+    if (state.lastSubscriptionRefresh == null) state.lastSubscriptionRefresh = ""
+    if (state.presenceSubscriptionSummary == null) state.presenceSubscriptionSummary = "none"
+    if (state.switchSubscriptionSummary == null) state.switchSubscriptionSummary = "none"
+    if (state.pendingScheduleStatus == null) state.pendingScheduleStatus = ""
+    if (state.approximateAddress == null) state.approximateAddress = ""
+    if (state.approximateAddressStatus == null) state.approximateAddressStatus = ""
+    if (state.nextPingDueMs == null) state.nextPingDueMs = 0L
     initialisePersonCreationState()
     initialisePersonEditingState()
-    atomicState.stateInitVersion = stateInitVersion()
+    state.stateInitVersion = stateInitVersion()
+}
+
+// ---------------- State store migration (5.3.0) ----------------
+// 5.3.0 moved every key from atomicState to plain state (the app is now
+// singleThreaded) and stores the Activity Report history in a compact form. On
+// Hubitat both names normally share one store, so the copy below is expected to find
+// nothing to do; it is here so a key that only atomicState holds is still carried over.
+
+Integer stateStoreVersion() { return 2 }
+
+List<String> keysMovedFromAtomicState() {
+    return [
+        "approximateAddress", "approximateAddressStatus", "currentConfidence", "currentOccupancy",
+        "evidenceTimes", "evidenceWatchdogScheduleStatus", "guestModeUntil", "guestModeUntilText",
+        "history", "ipStatus", "lastChanged", "lastDecision", "lastEvaluation", "lastEvaluationSummary",
+        "lastEvidenceEvent", "lastIpValidation", "lastNotificationAcceptedCount", "lastNotificationAttemptDevices",
+        "lastNotificationAttemptText", "lastNotificationAttemptTime", "lastNotificationFailure",
+        "lastNotificationText", "lastNotificationTime", "lastNotifiedOverallState", "lastOverallCommittedState",
+        "lastPingScheduled", "lastPingStarted", "lastSubscriptionRefresh", "manualDashboardSnapshotUntilMs",
+        "manualOverride", "manualOverrideText", "masterSetupMessage", "masterSetupPending", "nextPingDueMs",
+        "pendingAction", "pendingConfidence", "pendingDueMs", "pendingEvidence", "pendingPersonIpTestIndex",
+        "pendingReason", "pendingScheduleStatus", "pendingSince", "personCreatedMap",
+        "personCreationModelInitialised", "personEditingMap", "personStatusSnapshot",
+        "presenceSubscriptionSummary", "stateInitVersion", "suppressNextGuestSwitchReportUntil",
+        "suppressNextOutputReportUntil", "switchSubscriptionSummary", "thirdPartyStatusSnapshot"
+    ]
+}
+
+// Runs once per install. (1) Copies any key state lacks from atomicState. (2) Converts
+// the history rows from maps to compact strings (about a third of the size; the history
+// was most of the 67 KB state). (3) Drops the raw ping text kept on each IP row, which
+// nothing reads (it is still in the debug log).
+// Hub cost: one state read per later execution (the version check). The first run reads
+// atomicState only for keys state lacks, and rewrites the history once.
+void migrateStateStore() {
+    if (state.stateStoreVersion == stateStoreVersion()) return
+
+    keysMovedFromAtomicState().each { String key ->
+        if (state[key] == null) {
+            def value = null
+            try { value = atomicState[key] } catch (Throwable ignored) { }
+            if (value != null) state[key] = value
+        }
+    }
+
+    if (state.historyLog == null) {
+        List legacy = (state.history ?: []) as List
+        List<String> compact = []
+        legacy.each { row ->
+            if (row instanceof Map) {
+                Map r = row as Map
+                String msg = safeMessage((r.message ?: "").toString())
+                String key = r.containsKey("dedupeKey") ? (r.dedupeKey ?: "").toString() : msg
+                compact << encodeHistoryRow(historyRowTimeMs(r), safeMessage((r.type ?: "").toString()), msg, key)
+            } else if (row != null) {
+                compact << row.toString()
+            }
+        }
+        state.historyLog = compact
+    }
+    state.remove("history")
+
+    Map ipStatus = (state.ipStatus ?: [:]) as Map
+    ipStatus.each { k, row -> if (row instanceof Map) (row as Map).remove("raw") }
+    state.ipStatus = ipStatus
+
+    state.stateStoreVersion = stateStoreVersion()
 }
 
 @SuppressWarnings("unused")
@@ -897,43 +970,83 @@ void outputDevicePresenceHandler(evt) {
     else if (value == "not present" || value == "not_present" || value == "notpresent") externalOutputStateChanged("empty", "main status presence changed to not present")
 }
 
-void externalOutputStateChanged(String state, String reason) {
-    Boolean suppressReport = (((atomicState.suppressNextOutputReportUntil ?: 0L) as Long) > now())
-    if (suppressReport) {
-        atomicState.suppressNextOutputReportUntil = 0L
-        logDebug("Suppressed app-driven main status event: ${state} - ${reason}")
+// Echo suppression. When the app itself commands the main status device or the Guest
+// Mode switch, the device's own event comes back to this app's handlers and must not
+// be treated as a user action. Before 5.3.0 those handlers could run alongside the
+// command and read an atomicState flag set a moment earlier, inside a 5 second window.
+// With singleThreaded, the echo is queued until the commanding execution (and anything
+// already queued ahead of it, such as a ping sweep) has finished, which can take longer
+// than 5 seconds. So the window is now 30 seconds, and only an event carrying the value
+// the app commanded is suppressed: a genuine change to the other value is never hidden.
+Long echoSuppressWindowMs() { return 30000L }
+
+// Hub cost: two in-memory state writes, saved with the execution's single state write.
+void suppressOutputEcho(String occupancy) {
+    state.suppressNextOutputReportUntil = now() + echoSuppressWindowMs()
+    state.suppressNextOutputReportState = occupancy
+}
+
+// Hub cost: two in-memory state writes, saved with the execution's single state write.
+void suppressGuestSwitchEcho(String switchValue) {
+    state.suppressNextGuestSwitchReportUntil = now() + echoSuppressWindowMs()
+    state.suppressNextGuestSwitchReportValue = switchValue
+}
+
+// Main status device switch or presence event. The app's own echo is suppressed (the
+// child driver sends both a switch and a presence event for one command, so a matching
+// echo does not use the suppression up; a different value clears it). Anything else
+// re-runs the decision engine.
+// Hub cost: reads two state keys from the state already loaded for this execution;
+// a re-evaluation costs what evaluateOccupancy() costs.
+void externalOutputStateChanged(String occupancyState, String reason) {
+    String normalised = (occupancyState ?: "").toString().toLowerCase()
+    Boolean windowOpen = (((state.suppressNextOutputReportUntil ?: 0L) as Long) > now())
+    String expected = (state.suppressNextOutputReportState ?: "").toString()
+    if (windowOpen && (!expected || expected == normalised)) {
+        logDebug("Suppressed app-driven main status event: ${occupancyState} - ${reason}")
         return
     }
+    if (windowOpen) state.suppressNextOutputReportUntil = 0L
 
-    String normalised = (state ?: "").toString().toLowerCase()
     if (!(normalised in ["occupied", "empty"])) return
 
     // The main status/output device is an output mirror, not authoritative evidence.
     // An external off/not-present event on that device must not force Overall Away while any person
     // still has valid presence evidence. Re-run the normal decision engine instead so all user/IP,
     // third-party and Guest Mode evidence is respected, and departure delays still apply.
-    atomicState.lastDecision = "External main status change observed (${normalised}) - re-evaluating evidence instead of forcing state: ${reason}"
-    logInfo(atomicState.lastDecision)
+    state.lastDecision = "External main status change observed (${normalised}) - re-evaluating evidence instead of forcing state: ${reason}"
+    logInfo(state.lastDecision)
     evaluateOccupancy("external main status change: ${reason}")
 }
 
 // ---------------- Event handlers ----------------
 
+// Presence or third-party switch event: the main per-event path.
+// Hub cost: with singleThreaded, the app's state is loaded once when this execution
+// starts and written once when it ends, however many keys evaluateOccupancy() touches
+// (before 5.3.0, about 40 whole-state atomicState round trips per event).
 void genericEvidenceHandler(evt) {
     updateEvidenceTime(evt?.device, evt?.name)
-    atomicState.lastEvidenceEvent = "${timestamp()} - ${evt?.device?.displayName ?: 'device'} ${evt?.name ?: 'attribute'}=${evt?.value ?: ''}"
+    state.lastEvidenceEvent = "${timestamp()} - ${evt?.device?.displayName ?: 'device'} ${evt?.name ?: 'attribute'}=${evt?.value ?: ''}"
     logDebug("Evidence event: ${evt?.device?.displayName} ${evt?.name}=${evt?.value}")
+    if (evt?.name == "presence") departureConfirmOnPresenceEvent(evt?.device, (evt?.value ?: "").toString())
     evaluateOccupancy("evidence event: ${evt?.device?.displayName} ${evt?.value}")
 }
 
+// Guest Mode switch event. The app's own echo (the value it just commanded) is
+// suppressed once; any event inside the window ends the window, as before.
+// Hub cost: state loaded once and written once for the execution (was ~10 atomicState
+// round trips plus evaluateOccupancy()'s).
 void guestModeSwitchHandler(evt) {
     updateEvidenceTime(evt?.device, evt?.name)
     String value = (evt?.value ?: "").toString()
-    Boolean suppressReport = (((atomicState.suppressNextGuestSwitchReportUntil ?: 0L) as Long) > now())
+    Boolean windowOpen = (((state.suppressNextGuestSwitchReportUntil ?: 0L) as Long) > now())
+    String expected = (state.suppressNextGuestSwitchReportValue ?: "").toString()
+    Boolean suppressReport = windowOpen && (!expected || expected == value)
 
     if (value == "off") {
-        atomicState.guestModeUntil = 0L
-        atomicState.guestModeUntilText = ""
+        state.guestModeUntil = 0L
+        state.guestModeUntilText = ""
         unschedule("expireGuestMode")
         if (!suppressReport) {
             addHistory("guest mode", "Guest Mode ended from child switch")
@@ -942,16 +1055,16 @@ void guestModeSwitchHandler(evt) {
     } else if (value == "on") {
         if (!suppressReport) {
             Integer hours = guestModeDurationHoursValue()
-            atomicState.guestModeUntil = now() + (hours * 60L * 60L * 1000L)
-            atomicState.guestModeUntilText = formatEpochMs((atomicState.guestModeUntil ?: 0L) as Long)
+            state.guestModeUntil = now() + (hours * 60L * 60L * 1000L)
+            state.guestModeUntilText = formatEpochMs((state.guestModeUntil ?: 0L) as Long)
             Integer seconds = Math.max(1, hours * 60 * 60)
             runIn(seconds, "expireGuestMode", [overwrite: true])
-            addHistory("guest mode", "Guest Mode started from child switch until ${atomicState.guestModeUntilText}")
+            addHistory("guest mode", "Guest Mode started from child switch until ${state.guestModeUntilText}")
             notifyAll(guestModeOnNotificationText())
         }
     }
 
-    if (suppressReport) atomicState.suppressNextGuestSwitchReportUntil = 0L
+    if (windowOpen) state.suppressNextGuestSwitchReportUntil = 0L
     logDebug("Guest Mode switch event: ${evt?.device?.displayName} ${evt?.name}=${evt?.value}")
     evaluateOccupancy("Guest Mode switch ${value}")
 }
@@ -985,10 +1098,10 @@ void scheduleEvidenceWatchdog() {
     if (!masterPresenceStatusConfigured()) return
     try {
         runEvery5Minutes("evaluateEvidenceWatchdog")
-        atomicState.evidenceWatchdogScheduleStatus = "Registered at ${timestamp()}"
+        state.evidenceWatchdogScheduleStatus = "Registered at ${timestamp()}"
     } catch (Throwable t) {
-        atomicState.evidenceWatchdogScheduleStatus = "Failed to register at ${timestamp()}: ${t.message}"
-        logWarn(atomicState.evidenceWatchdogScheduleStatus)
+        state.evidenceWatchdogScheduleStatus = "Failed to register at ${timestamp()}: ${t.message}"
+        logWarn(state.evidenceWatchdogScheduleStatus)
     }
 }
 
@@ -1003,15 +1116,15 @@ void evaluateEvidenceWatchdog() {
 // expireGuestMode() via a single unprotected runIn (startGuestMode(),
 // guestModeSwitchHandler(), and the resume-after-restart path in initialize()),
 // and if Hubitat drops that callback, guestModeActive() stays true forever - not
-// because atomicState.guestModeUntil is wrong (that correctly falls into the past),
+// because state.guestModeUntil is wrong (that correctly falls into the past),
 // but because guestModeActive() also treats the child switch's live "on" state as
 // sufficient on its own, and only expireGuestMode() ever turns that switch off.
 // So a single missed runIn silently holds the house "occupied" via Guest Mode
 // indefinitely, past its intended duration, with nothing else positioned to
-// notice. Reuses atomicState.guestModeUntil directly rather than tracking a
+// notice. Reuses state.guestModeUntil directly rather than tracking a
 // separate due-time field, since that's already exactly the expiry deadline.
 void ensureGuestModeExpiryNotStuck() {
-    Long until = (atomicState.guestModeUntil ?: 0L) as Long
+    Long until = (state.guestModeUntil ?: 0L) as Long
     if (until <= 0L) return
     Long graceMs = 60000L
     if (now() <= (until + graceMs)) return
@@ -1019,15 +1132,15 @@ void ensureGuestModeExpiryNotStuck() {
     def gm = existingGuestModeSwitchDevice()
     Boolean switchStillOn = gm && safeCurrentValue(gm, "switch") == "on"
     if (switchStillOn) {
-        atomicState.lastDecision = "Guest Mode expiry was overdue - watchdog forced expiry at ${timestamp()}"
+        state.lastDecision = "Guest Mode expiry was overdue - watchdog forced expiry at ${timestamp()}"
         expireGuestMode()
     } else {
         // Switch is already off (e.g. it was manually toggled through a path that
         // didn't also clear the timer) - just clear the stale deadline, don't
         // re-run expireGuestMode()'s notification/history side effects a second
         // time for something that already happened.
-        atomicState.guestModeUntil = 0L
-        atomicState.guestModeUntilText = ""
+        state.guestModeUntil = 0L
+        state.guestModeUntilText = ""
     }
 }
 
@@ -1045,17 +1158,17 @@ void ensureGuestModeExpiryNotStuck() {
 // interval, so normal scheduling jitter doesn't trigger it needlessly.
 void ensurePingScheduleNotStuck() {
     if (!allConfiguredIps()) return
-    Long dueMs = (atomicState.nextPingDueMs ?: 0L) as Long
+    Long dueMs = (state.nextPingDueMs ?: 0L) as Long
     if (dueMs <= 0L) return
     Long graceMs = Math.max(60000L, pingIntervalValue() * 1000L)
     if (now() > (dueMs + graceMs)) {
-        atomicState.lastPingScheduled = "Ping schedule was overdue by more than ${(graceMs / 1000L) as Long}s - watchdog triggered a recovery sweep at ${timestamp()}"
+        state.lastPingScheduled = "Ping schedule was overdue by more than ${(graceMs / 1000L) as Long}s - watchdog triggered a recovery sweep at ${timestamp()}"
         runPingChecks()
     }
 }
 
 void ensurePendingTransitionScheduled(String reason = "ensure pending transition") {
-    String pending = (atomicState.pendingAction ?: "").toString().toLowerCase()
+    String pending = (state.pendingAction ?: "").toString().toLowerCase()
     if (!(pending in ["occupied", "empty"])) return
 
     Long dueMs = pendingDueMsValue()
@@ -1063,7 +1176,7 @@ void ensurePendingTransitionScheduled(String reason = "ensure pending transition
 
     Long remainingMs = dueMs - now()
     if (remainingMs <= 0L) {
-        atomicState.pendingScheduleStatus = "Pending ${pending} is due; watchdog queued at ${timestamp()} - ${reason}"
+        state.pendingScheduleStatus = "Pending ${pending} is due; watchdog queued at ${timestamp()} - ${reason}"
         runIn(1, "pendingTransitionWatchdog", [overwrite: true])
         return
     }
@@ -1073,7 +1186,7 @@ void ensurePendingTransitionScheduled(String reason = "ensure pending transition
     else runIn(seconds, "setEmptyScheduled", [overwrite: true])
 
     runIn(seconds + 5, "pendingTransitionWatchdog", [overwrite: true])
-    atomicState.pendingScheduleStatus = "Pending ${pending} ensured for ${seconds} seconds at ${timestamp()} - ${reason}"
+    state.pendingScheduleStatus = "Pending ${pending} ensured for ${seconds} seconds at ${timestamp()} - ${reason}"
 }
 
 @SuppressWarnings("unused")
@@ -1084,7 +1197,7 @@ void pendingTransitionWatchdog() {
 }
 
 Boolean processExpiredPendingActionIfDue(String reason = "expired pending action") {
-    String pending = (atomicState.pendingAction ?: "").toString().toLowerCase()
+    String pending = (state.pendingAction ?: "").toString().toLowerCase()
     if (!(pending in ["occupied", "empty"])) return false
 
     Long dueMs = pendingDueMsValue()
@@ -1093,7 +1206,7 @@ Boolean processExpiredPendingActionIfDue(String reason = "expired pending action
     if (state.processingExpiredPendingAction == true) return false
     state.processingExpiredPendingAction = true
     try {
-        atomicState.pendingScheduleStatus = "Processing expired pending ${pending} at ${timestamp()} - ${reason}"
+        state.pendingScheduleStatus = "Processing expired pending ${pending} at ${timestamp()} - ${reason}"
         if (pending == "occupied") setOccupiedScheduled()
         else setEmptyScheduled()
         return true
@@ -1104,10 +1217,55 @@ Boolean processExpiredPendingActionIfDue(String reason = "expired pending action
 
 // ---------------- IP ping ----------------
 
+// The scheduled IP check, one address per execution (5.3.1). NetworkUtils.ping blocks for every ping it sends, and an
+// address that does not answer (a sleeping phone) holds the execution for each timeout. Since 5.3.0 the app is
+// singleThreaded, so a whole sweep in one execution would hold every presence event behind it; HAI measured 7.1 s a run.
+// Now each address is pinged in its own short execution, presence events run in between, and the evaluation runs once,
+// after the last address, exactly as before. The manual dashboard refresh still sweeps in one go, because its page shows
+// the result straight away.
+// Hub cost: per execution, one address's pings plus one small state write (state.pingSweep); per sweep, one evaluation.
 @SuppressWarnings("unused")
 void runPingChecks() {
-    // Scheduled and normal automatic checks retain the configured failure threshold.
-    runPingChecksInternal(false, "IP check")
+    List<String> ips = allConfiguredIps()
+    if (!ips) { runPingChecksInternal(false, "IP check"); return }
+    state.lastPingStarted = timestamp()
+    // Holds off ensurePingScheduleNotStuck while the sweep runs: allow each address its full timeout.
+    state.nextPingDueMs = now() + 60000L + (ips.size() * pingCountValue() * 5000L)
+    state.pingSweep = [ips: ips, i: 0, status: [:]]
+    runPingStep()
+}
+
+// One address of the scheduled sweep; the next is a separate execution so other events can run in between.
+@SuppressWarnings("unused")
+void runPingStep() {
+    Map sweep = state.pingSweep instanceof Map ? (Map) state.pingSweep : null
+    if (sweep == null) return
+    List ips = (List) (sweep.ips ?: [])
+    int i = (sweep.i ?: 0) as int
+    Map had = (state.ipStatus ?: [:]) as Map
+    Map done = new LinkedHashMap((Map) (sweep.status ?: [:]))
+    if (i < ips.size()) {
+        String ip = ips[i] as String
+        done[ip] = pingIpAddress(ip, (had[ip] ?: [:]) as Map)
+        if (((Map) done[ip]).lastReachable == true) cancelDepartureConfirmForIp(ip, "answered the scheduled IP check")
+        i++
+    }
+    if (i < ips.size()) {
+        state.pingSweep = [ips: ips, i: i, status: done]
+        runInMillis(200, "runPingStep", [overwrite: true])
+        return
+    }
+    state.remove("pingSweep")
+    // A departure confirmation (5.3.4) may have pinged an address after this sweep did; keep the newer row.
+    Map current = (state.ipStatus ?: [:]) as Map
+    done.keySet().toList().each { k ->
+        Map c = current[k] instanceof Map ? (Map) current[k] : null
+        Map d = done[k] instanceof Map ? (Map) done[k] : null
+        if (c && d && longValue(c.lastCheckedMs, 0L) > longValue(d.lastCheckedMs, 0L)) done[k] = c
+    }
+    state.ipStatus = done
+    evaluateOccupancy("IP check", false)
+    scheduleNextPing()
 }
 
 void runManualDashboardRefresh() {
@@ -1118,26 +1276,30 @@ void runManualDashboardRefresh() {
     markManualDashboardSnapshot()
 }
 
+// Hub cost: reads and writes state.ipStatus in memory; one state load and one write for
+// the whole sweep and the evaluation it triggers. With singleThreaded, other events
+// queue behind the sweep while it pings (pingCount pings per configured IP).
 void runPingChecksInternal(Boolean manualSingleSweepIp, String reason) {
     List<String> ips = allConfiguredIps()
-    atomicState.lastPingStarted = timestamp()
+    state.lastPingStarted = timestamp()
 
     if (!ips) {
-        atomicState.ipStatus = [:]
-        atomicState.lastPingScheduled = "No IP addresses configured"
+        state.ipStatus = [:]
+        state.lastPingScheduled = "No IP addresses configured"
         evaluateOccupancy(reason, manualSingleSweepIp == true)
         return
     }
 
-    Map status = (atomicState.ipStatus ?: [:]) as Map
+    Map status = (state.ipStatus ?: [:]) as Map
     Map newStatus = [:]
 
     ips.each { String ip ->
         Map row = pingIpAddress(ip, (status[ip] ?: [:]) as Map)
         newStatus[ip] = row
+        if (row.lastReachable == true) cancelDepartureConfirmForIp(ip, "answered the IP check")
     }
 
-    atomicState.ipStatus = newStatus
+    state.ipStatus = newStatus
     evaluateOccupancy(reason, manualSingleSweepIp == true)
     scheduleNextPing()
 }
@@ -1146,15 +1308,18 @@ void markManualDashboardSnapshot() {
     // Hubitat dynamic pages can render more than once around a button action. A
     // short timestamp window is repeat-safe, unlike a one-use Boolean flag that
     // could be consumed by an intermediate render before the table is displayed.
-    atomicState.manualDashboardSnapshotUntilMs = now() + 30000L
+    state.manualDashboardSnapshotUntilMs = now() + 30000L
 }
 
 Boolean manualDashboardSnapshotActive() {
-    Long untilMs = (atomicState.manualDashboardSnapshotUntilMs ?: 0L) as Long
+    Long untilMs = (state.manualDashboardSnapshotUntilMs ?: 0L) as Long
     return untilMs > 0L && now() <= untilMs
 }
 
-Map pingIpAddress(String ip, Map existingRow = [:]) {
+// Hub cost: no state access; the caller stores the returned row.
+// fullCount (5.3.4, departure confirmation): send the remaining pings after an unanswered first one even when the
+// address was not answering last time.
+Map pingIpAddress(String ip, Map existingRow = [:], Boolean fullCount = false) {
     Map row = (existingRow ?: [:]) as Map
     Boolean reachable = false
     String packetLoss = ""
@@ -1165,10 +1330,25 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
     Integer averageMs = null
 
     try {
-        def pingData = hubitat.helper.NetworkUtils.ping(ip, pingCountValue())
+        // One ping first (5.3.2). Any reply means reachable, whatever the count, so a device that answers is settled by one
+        // ping; only one that does not answer gets the remaining pings. Same verdict as before, but a reachable phone
+        // costs one round trip instead of pingCount pings about a second apart (HAI measured 2.5 s a run after 5.3.1).
+        // Hub cost: one ping per reachable address per sweep; unchanged for an address that does not answer.
+        Integer wanted = pingCountValue()
+        def pingData = hubitat.helper.NetworkUtils.ping(ip, 1)
         raw = pingData?.toString() ?: ""
-
         Map parsed = parsePingOutcome(pingData, raw)
+        // The remaining pings only when the address answered last time (5.3.3): they exist to confirm that a device which
+        // was home has really stopped answering, before it counts towards Away. An address that was already not answering
+        // (a phone that is out) gets one ping per sweep; the failure count and departure delay still decide Away as before.
+        // HAI measured 5.3.2 at 3.4 s a run, mostly unanswered pings waiting out their timeouts.
+        // Hub cost: one ping per address per sweep, except pingCount pings for an address that has just stopped answering.
+        boolean wasReachable = ((existingRow ?: [:]).lastResult ?: '') == 'reachable'
+        if (parsed.reachable != true && wanted > 1 && (wasReachable || fullCount == true)) {
+            pingData = hubitat.helper.NetworkUtils.ping(ip, wanted - 1)
+            raw = pingData?.toString() ?: ""
+            parsed = parsePingOutcome(pingData, raw)
+        }
         reachable = parsed.reachable == true
         packetLoss = (parsed.packetLoss ?: "").toString()
         packetsReceived = parsed.packetsReceived instanceof Integer ? parsed.packetsReceived as Integer : null
@@ -1191,7 +1371,9 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
     row.lastReachable = reachable
     row.lastResult = reachable ? "reachable" : "unreachable"
     row.error = errorText
-    row.raw = raw
+    // The raw ping text is no longer kept on the row (5.3.0): nothing reads it, and it
+    // rode on every state load. It is still in the debug log line below.
+    row.remove("raw")
 
     if (reachable) {
         row.failureCount = 0
@@ -1208,33 +1390,216 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
 
 void scheduleNextPing() {
     if (!allConfiguredIps()) {
-        atomicState.lastPingScheduled = "No IP addresses configured"
-        atomicState.nextPingDueMs = 0L
+        state.lastPingScheduled = "No IP addresses configured"
+        state.nextPingDueMs = 0L
         return
     }
 
     Integer seconds = pingIntervalValue()
-    atomicState.lastPingScheduled = "Next IP check scheduled in ${seconds} seconds at ${timestamp()}"
-    atomicState.nextPingDueMs = now() + (seconds * 1000L)
+    state.lastPingScheduled = "Next IP check scheduled in ${seconds} seconds at ${timestamp()}"
+    state.nextPingDueMs = now() + (seconds * 1000L)
     runIn(seconds, "runPingChecks", [overwrite: true])
+}
+
+// ---------------- Departure confirmation (5.3.4) ----------------
+// "The app could be wrong. A ping is a very discrete second guess." When a person's phone-app presence device reports
+// 'not present' while their network evidence still says home, the phone is pinged three times over two minutes
+// (at about 1 s, 61 s and 121 s, full pingCount each) before the departure is believed. Until then the person's IP
+// evidence counts as home. Any answer ends it (person stays home); three misses end it and the normal logic decides,
+// with the departure delay applying as before. A 'present' from the phone app, or the address answering a normal
+// sweep, cancels it. People without an IP are unchanged.
+// State: state.departureConfirm = ["<person index>": [u: pending-until ms, n: attempts done]], written with the rest of
+// the execution's state. One schedule name, departureConfirmStep, with overwrite: each step re-arms it for the
+// earliest attempt still due, so several people can be confirmed at once on that one name.
+// Log lines only (not Activity Report rows), so the history does not grow with each check.
+// Hub cost: per departure event, up to 3 short executions, each one person's address(es) at pingCount pings
+// (about 9 s worst case in total), plus one evaluation at the end. No periodic schedule.
+
+Long departureConfirmWindowMs() { return 180000L }
+Long departureConfirmSpacingMs() { return 60000L }
+Integer departureConfirmAttempts() { return 3 }
+
+Map departureConfirmMap() {
+    return state.departureConfirm instanceof Map ? new LinkedHashMap((Map) state.departureConfirm) : [:]
+}
+
+void storeDepartureConfirmMap(Map m) {
+    if (m) state.departureConfirm = m
+    else {
+        state.remove("departureConfirm")
+        unschedule("departureConfirmStep")
+    }
+}
+
+Boolean departureConfirmActive(Integer index) {
+    if (index == null || !(state.departureConfirm instanceof Map)) return false
+    def e = ((Map) state.departureConfirm)[index.toString()]
+    return (e instanceof Map) && longValue(((Map) e).u, 0L) >= now()
+}
+
+// When the next attempt for an entry is due: start + 1 s + 60 s per attempt already made.
+Long departureConfirmNextDueMs(Map e) {
+    Long start = longValue(e.u, 0L) - departureConfirmWindowMs()
+    Integer n = (e.n ?: 0) as Integer
+    return start + 1000L + (n * departureConfirmSpacingMs())
+}
+
+// Persons (indexes) whose saved presence devices include this device.
+List<Integer> personIndexesForPresenceDevice(dev) {
+    List<Integer> found = []
+    if (!dev) return found
+    String devId = dev.id?.toString()
+    Integer count = personCountValue()
+    for (int i = 1; i <= count; i++) {
+        if (!personCreatedValue(i)) continue
+        if (asList(settings["presenceDevices${i}"]).any { it?.id?.toString() == devId }) found << i
+    }
+    return found
+}
+
+// Called from genericEvidenceHandler for presence events, before the evaluation.
+void departureConfirmOnPresenceEvent(dev, String value) {
+    if (!(value in ["present", "not present"])) return
+    List<Integer> owners = personIndexesForPresenceDevice(dev)
+    if (!owners) return
+    Map m = departureConfirmMap()
+    Boolean changed = false
+    Boolean started = false
+    Map ipStatus = (state.ipStatus ?: [:]) as Map
+    owners.each { Integer idx ->
+        String key = idx.toString()
+        if (value == "present") {
+            if (m.containsKey(key)) {
+                m.remove(key)
+                changed = true
+                logInfo("Departure check: ${personDisplayNameForIndex(idx)}: phone app says present again; departure check cancelled")
+            }
+            return
+        }
+        if (m.containsKey(key) && departureConfirmActive(idx)) return
+        List<String> ips = configuredIpsForPerson(idx)
+        if (!ips) return
+        // Only a person the network currently counts as home needs the second guess; one already not answering
+        // gets no confirmation, so it can never make an absent person look present.
+        if (!ips.any { String ip -> ipIsReachableAndFresh((ipStatus[ip] ?: null) as Map) }) return
+        m[key] = [u: now() + departureConfirmWindowMs(), n: 0]
+        changed = true
+        started = true
+        logInfo("Departure check: ${personDisplayNameForIndex(idx)}: phone app says not present; checking the phone on the network before believing it")
+    }
+    if (!changed) return
+    storeDepartureConfirmMap(m)
+    if (started) runIn(1, "departureConfirmStep", [overwrite: true])
+}
+
+// One attempt for the person whose attempt is due first; then re-arms for the next due attempt.
+@SuppressWarnings("unused")
+void departureConfirmStep() {
+    Map m = departureConfirmMap()
+    if (!m) return
+    String key = null
+    Long due = Long.MAX_VALUE
+    m.each { k, e ->
+        if (e instanceof Map) {
+            Long d = departureConfirmNextDueMs((Map) e)
+            if (d < due) { due = d; key = k.toString() }
+        }
+    }
+    if (key == null) { storeDepartureConfirmMap([:]); return }
+    if (due > now() + 1000L) { scheduleDepartureConfirmStep(m); return }
+
+    Integer idx = key as Integer
+    String name = personDisplayNameForIndex(idx)
+    List<String> ips = configuredIpsForPerson(idx)
+    Map ipStatus = (state.ipStatus ?: [:]) as Map
+    Boolean answered = false
+    for (String ip : ips) {
+        Map row = pingIpAddress(ip, (ipStatus[ip] ?: [:]) as Map, true)
+        ipStatus[ip] = row
+        if (row.lastReachable == true) { answered = true; break }
+    }
+    state.ipStatus = ipStatus
+    Map e = (Map) m[key]
+    Integer n = ((e.n ?: 0) as Integer) + 1
+
+    if (answered || !ips) {
+        m.remove(key)
+        storeDepartureConfirmMap(m)
+        if (ips) logInfo("Departure check: ${name}: phone answered on the network (attempt ${n}); staying home")
+        scheduleDepartureConfirmStep(m)
+        evaluateOccupancy("departure check: ${name} answered")
+        return
+    }
+    if (n >= departureConfirmAttempts()) {
+        m.remove(key)
+        storeDepartureConfirmMap(m)
+        logInfo("Departure check: ${name}: phone did not answer ${n} network checks; departure goes ahead under the normal delay")
+        scheduleDepartureConfirmStep(m)
+        evaluateOccupancy("departure check: ${name} not answering")
+        return
+    }
+    m[key] = [u: e.u, n: n]
+    storeDepartureConfirmMap(m)
+    scheduleDepartureConfirmStep(m)
+}
+
+void scheduleDepartureConfirmStep(Map m) {
+    if (!m) return
+    Long due = Long.MAX_VALUE
+    m.each { k, e -> if (e instanceof Map) due = Math.min(due, departureConfirmNextDueMs((Map) e)) }
+    if (due == Long.MAX_VALUE) return
+    Integer seconds = Math.max(1, Math.ceil(((due - now()) as Double) / 1000D) as Integer)
+    runIn(seconds, "departureConfirmStep", [overwrite: true])
+}
+
+// A normal check reached the address: cancel the confirmation of every person who has it.
+void cancelDepartureConfirmForIp(String ip, String why) {
+    if (!(state.departureConfirm instanceof Map)) return
+    Map m = departureConfirmMap()
+    Boolean changed = false
+    m.keySet().toList().each { k ->
+        Integer idx = k as Integer
+        if (ip in configuredIpsForPerson(idx)) {
+            m.remove(k)
+            changed = true
+            logInfo("Departure check: ${personDisplayNameForIndex(idx)}: phone ${why}; departure check cancelled")
+        }
+    }
+    if (changed) storeDepartureConfirmMap(m)
+}
+
+// Safety net if a step never fires: past its pending-until time an entry no longer holds the IP evidence; drop it.
+void pruneExpiredDepartureConfirms() {
+    if (!(state.departureConfirm instanceof Map)) return
+    Map m = departureConfirmMap()
+    Long nowMs = now()
+    List expired = m.findAll { k, e -> !(e instanceof Map) || longValue(((Map) e).u, 0L) < nowMs }.collect { it.key }
+    if (!expired) return
+    expired.each { m.remove(it) }
+    storeDepartureConfirmMap(m)
 }
 
 // ---------------- Decision engine ----------------
 
+// The decision engine, run for every evidence event, ping sweep and watchdog tick.
+// Hub cost: works on the state loaded once for this execution; the state is written
+// once when the execution ends. Before 5.3.0 this function alone made 23 atomicState
+// touches, each a read or write of the whole state map, plus those of its callees.
 void evaluateOccupancy(String reason = "evaluation", Boolean manualSingleSweepIp = false) {
     initialiseState()
 
     if (processExpiredPendingActionIfDue("before ${reason}")) return
+    pruneExpiredDepartureConfirms()
 
     Map result = evaluateAllEvidence(manualSingleSweepIp == true)
-    atomicState.lastEvaluation = timestamp()
-    atomicState.lastEvaluationSummary = result.summary ?: ""
+    state.lastEvaluation = timestamp()
+    state.lastEvaluationSummary = result.summary ?: ""
     recordUserStatusChanges(result)
     recordThirdPartyStatusChanges(result)
     syncPersonOutputDevices()
 
     if (manualOverrideActive()) {
-        atomicState.pendingAction = ""
+        state.pendingAction = ""
         unschedule("setOccupiedScheduled")
         unschedule("setEmptyScheduled")
         String override = manualOverrideValue()
@@ -1244,35 +1609,35 @@ void evaluateOccupancy(String reason = "evaluation", Boolean manualSingleSweepIp
     }
 
     if (result.guestModeActive == true) {
-        atomicState.pendingAction = ""
+        state.pendingAction = ""
         unschedule("setEmptyScheduled")
         scheduleOccupied("Guest Mode active - ${reason}", 100, "Guest Mode")
         return
     }
 
     if (result.hasConfiguredPresenceSources != true) {
-        atomicState.pendingAction = ""
+        state.pendingAction = ""
         unschedule("setOccupiedScheduled")
         unschedule("setEmptyScheduled")
-        atomicState.currentOccupancy = "pending_config"
-        atomicState.currentConfidence = 0
-        atomicState.lastDecision = "Pending user and 3rd party systems configuration - ${reason}"
-        atomicState.lastChanged = timestamp()
-        atomicState.lastNotifiedOverallState = ""
-        logDebug(atomicState.lastDecision)
+        state.currentOccupancy = "pending_config"
+        state.currentConfidence = 0
+        state.lastDecision = "Pending user and 3rd party systems configuration - ${reason}"
+        state.lastChanged = timestamp()
+        state.lastNotifiedOverallState = ""
+        logDebug(state.lastDecision)
         return
     }
 
     String committed = committedOccupancyState()
 
     if (result.occupied == true) {
-        atomicState.pendingAction = ""
-        atomicState.pendingDueMs = 0L
+        state.pendingAction = ""
+        state.pendingDueMs = 0L
         unschedule("setEmptyScheduled")
         unschedule("pendingTransitionWatchdog")
         if (committed == "occupied") {
-            atomicState.lastDecision = "Holding Home - ${reason}; ${result.summary}"
-            logDebug(atomicState.lastDecision)
+            state.lastDecision = "Holding Home - ${reason}; ${result.summary}"
+            logDebug(state.lastDecision)
         } else {
             scheduleOccupied(reason, result.confidence as Integer, result.bestEvidence ?: "")
         }
@@ -1282,12 +1647,12 @@ void evaluateOccupancy(String reason = "evaluation", Boolean manualSingleSweepIp
     if (result.allAbsent == true) {
         unschedule("setOccupiedScheduled")
         if (committed == "empty") {
-            atomicState.pendingAction = ""
-            atomicState.pendingDueMs = 0L
+            state.pendingAction = ""
+            state.pendingDueMs = 0L
             unschedule("setEmptyScheduled")
             unschedule("pendingTransitionWatchdog")
-            atomicState.lastDecision = "Holding Away - ${reason}; ${result.summary}"
-            logDebug(atomicState.lastDecision)
+            state.lastDecision = "Holding Away - ${reason}; ${result.summary}"
+            logDebug(state.lastDecision)
         } else {
             scheduleEmpty(reason, result.confidence as Integer, result.bestEvidence ?: "")
         }
@@ -1299,10 +1664,10 @@ void evaluateOccupancy(String reason = "evaluation", Boolean manualSingleSweepIp
     // (occupied == false always implies allAbsent == true), so this branch cannot
     // currently be reached. Left in place in case a future change to the evidence
     // model introduces a genuine "mixed" state, rather than falling through silently.
-    atomicState.pendingAction = ""
-    atomicState.lastDecision = "Holding previous state - ${reason}; ${result.summary}"
-    addHistory("hold", atomicState.lastDecision)
-    logDebug(atomicState.lastDecision)
+    state.pendingAction = ""
+    state.lastDecision = "Holding previous state - ${reason}; ${result.summary}"
+    addHistory("hold", state.lastDecision)
+    logDebug(state.lastDecision)
 }
 
 Map evaluateAllEvidence(Boolean manualSingleSweepIp = false) {
@@ -1344,6 +1709,8 @@ Map evaluateAllEvidence(Boolean manualSingleSweepIp = false) {
     ]
 }
 
+// Hub cost: in-memory reads of state.ipStatus, one per IP (each was a whole-state
+// atomicState read before 5.3.0).
 Map evaluatePerson(Map profile, Boolean manualSingleSweepIp = false) {
     String name = profile.name ?: "Person ${profile.index}"
     Integer score = 0
@@ -1366,7 +1733,7 @@ Map evaluatePerson(Map profile, Boolean manualSingleSweepIp = false) {
 
     Boolean ipReachable = false
     (profile.ips ?: []).each { String ip ->
-        Map row = ((atomicState.ipStatus ?: [:]) as Map)[ip] as Map
+        Map row = ((state.ipStatus ?: [:]) as Map)[ip] as Map
         if (manualSingleSweepIp == true) {
             // For the Manual Refresh data action, use the most recent full sweep
             // exactly as it completed. A failed sweep contributes no IP presence
@@ -1384,6 +1751,12 @@ Map evaluatePerson(Map profile, Boolean manualSingleSweepIp = false) {
         } else if (row?.lastReachable == true) {
             ignored << "${ip}=reachable stale"
         }
+    }
+    // While a departure confirmation runs for this person (5.3.4), the phone app has said they left but the
+    // network has not yet been asked; their IP evidence keeps counting as home until the confirmation ends.
+    if (!ipReachable && profile.ips && departureConfirmActive(profile.index as Integer)) {
+        ipReachable = true
+        evidence << "${(profile.ips as List)[0]}=confirming departure"
     }
     if (ipReachable) score += weightIp()
 
@@ -1453,22 +1826,23 @@ Map evaluateGuestEvidence() {
     ]
 }
 
+// Hub cost: in-memory state reads and writes only (was 12 atomicState round trips).
 void scheduleOccupied(String reason, Integer confidence, String evidence) {
     Integer delay = arrivalDelayValue()
     if (delay <= 0) {
-        atomicState.pendingAction = ""
-        atomicState.pendingDueMs = 0L
+        state.pendingAction = ""
+        state.pendingDueMs = 0L
         unschedule("setOccupiedScheduled")
         unschedule("pendingTransitionWatchdog")
         setOccupied(reason, confidence, evidence)
         return
     }
 
-    String pending = (atomicState.pendingAction ?: "").toString().toLowerCase()
+    String pending = (state.pendingAction ?: "").toString().toLowerCase()
     Long dueMs = pendingDueMsValue()
     if (pending == "occupied" && dueMs > now()) {
         ensurePendingTransitionScheduled("occupied already pending")
-        logDebug("Occupied already scheduled since ${atomicState.pendingSince}")
+        logDebug("Occupied already scheduled since ${state.pendingSince}")
         return
     }
     if (pending == "occupied" && dueMs > 0L && dueMs <= now()) {
@@ -1476,34 +1850,35 @@ void scheduleOccupied(String reason, Integer confidence, String evidence) {
         return
     }
 
-    atomicState.pendingAction = "occupied"
-    atomicState.pendingDueMs = now() + (delay * 1000L)
-    atomicState.pendingReason = reason
-    atomicState.pendingConfidence = confidence
-    atomicState.pendingEvidence = evidence
-    atomicState.pendingSince = timestamp()
-    atomicState.lastDecision = "Scheduling occupied in ${delay} seconds - ${reason}"
-    addHistory("pending occupied", atomicState.lastDecision)
+    state.pendingAction = "occupied"
+    state.pendingDueMs = now() + (delay * 1000L)
+    state.pendingReason = reason
+    state.pendingConfidence = confidence
+    state.pendingEvidence = evidence
+    state.pendingSince = timestamp()
+    state.lastDecision = "Scheduling occupied in ${delay} seconds - ${reason}"
+    addHistory("pending occupied", state.lastDecision)
     runIn(delay, "setOccupiedScheduled", [overwrite: true])
     runIn(delay + 5, "pendingTransitionWatchdog", [overwrite: true])
 }
 
+// Hub cost: in-memory state reads and writes only (was 12 atomicState round trips).
 void scheduleEmpty(String reason, Integer confidence, String evidence) {
     Integer delay = departureDelaySecondsValue()
     if (delay <= 0) {
-        atomicState.pendingAction = ""
-        atomicState.pendingDueMs = 0L
+        state.pendingAction = ""
+        state.pendingDueMs = 0L
         unschedule("setEmptyScheduled")
         unschedule("pendingTransitionWatchdog")
         setEmpty(reason, confidence, evidence)
         return
     }
 
-    String pending = (atomicState.pendingAction ?: "").toString().toLowerCase()
+    String pending = (state.pendingAction ?: "").toString().toLowerCase()
     Long dueMs = pendingDueMsValue()
     if (pending == "empty" && dueMs > now()) {
         ensurePendingTransitionScheduled("empty already pending")
-        logDebug("Empty already scheduled since ${atomicState.pendingSince}")
+        logDebug("Empty already scheduled since ${state.pendingSince}")
         return
     }
     if (pending == "empty" && dueMs > 0L && dueMs <= now()) {
@@ -1511,72 +1886,76 @@ void scheduleEmpty(String reason, Integer confidence, String evidence) {
         return
     }
 
-    atomicState.pendingAction = "empty"
-    atomicState.pendingDueMs = now() + (delay * 1000L)
-    atomicState.pendingReason = reason
-    atomicState.pendingConfidence = confidence
-    atomicState.pendingEvidence = evidence
-    atomicState.pendingSince = timestamp()
-    atomicState.lastDecision = "Scheduling empty in ${delay} seconds - ${reason}"
-    addHistory("pending empty", atomicState.lastDecision)
+    state.pendingAction = "empty"
+    state.pendingDueMs = now() + (delay * 1000L)
+    state.pendingReason = reason
+    state.pendingConfidence = confidence
+    state.pendingEvidence = evidence
+    state.pendingSince = timestamp()
+    state.lastDecision = "Scheduling empty in ${delay} seconds - ${reason}"
+    addHistory("pending empty", state.lastDecision)
     runIn(delay, "setEmptyScheduled", [overwrite: true])
     runIn(delay + 5, "pendingTransitionWatchdog", [overwrite: true])
 }
 
 @SuppressWarnings("unused")
 void setOccupiedScheduled() {
-    setOccupied((atomicState.pendingReason ?: "scheduled occupied").toString(), (atomicState.pendingConfidence ?: 0) as Integer, (atomicState.pendingEvidence ?: "").toString())
+    setOccupied((state.pendingReason ?: "scheduled occupied").toString(), (state.pendingConfidence ?: 0) as Integer, (state.pendingEvidence ?: "").toString())
 }
 
+// Hub cost: one state load and one state write for the runIn execution (was 18
+// atomicState round trips plus those of setEmpty()).
 @SuppressWarnings("unused")
 void setEmptyScheduled() {
     Map result = evaluateAllEvidence()
     if (result.occupied == true || result.guestModeActive == true) {
-        atomicState.pendingAction = ""
-        atomicState.pendingDueMs = 0L
-        atomicState.lastDecision = "Cancelled empty - presence returned before departure delay expired"
-        addHistory("cancel empty", atomicState.lastDecision)
-        logInfo(atomicState.lastDecision)
+        state.pendingAction = ""
+        state.pendingDueMs = 0L
+        state.lastDecision = "Cancelled empty - presence returned before departure delay expired"
+        addHistory("cancel empty", state.lastDecision)
+        logInfo(state.lastDecision)
         return
     }
 
     if (result.hasConfiguredPresenceSources != true) {
-        atomicState.pendingAction = ""
-        atomicState.pendingDueMs = 0L
-        atomicState.currentOccupancy = "pending_config"
-        atomicState.currentConfidence = 0
-        atomicState.lastDecision = "Cancelled empty - pending user and 3rd party systems configuration"
-        atomicState.lastNotifiedOverallState = ""
-        logInfo(atomicState.lastDecision)
+        state.pendingAction = ""
+        state.pendingDueMs = 0L
+        state.currentOccupancy = "pending_config"
+        state.currentConfidence = 0
+        state.lastDecision = "Cancelled empty - pending user and 3rd party systems configuration"
+        state.lastNotifiedOverallState = ""
+        logInfo(state.lastDecision)
         return
     }
 
     if (result.allAbsent == true) {
-        setEmpty((atomicState.pendingReason ?: "scheduled empty").toString(), (result.confidence ?: 0) as Integer, (result.bestEvidence ?: "").toString())
+        setEmpty((state.pendingReason ?: "scheduled empty").toString(), (result.confidence ?: 0) as Integer, (result.bestEvidence ?: "").toString())
     } else {
-        atomicState.pendingAction = ""
-        atomicState.pendingDueMs = 0L
-        atomicState.lastDecision = "Cancelled empty - not all evidence is absent"
-        addHistory("cancel empty", atomicState.lastDecision)
-        logInfo(atomicState.lastDecision)
+        state.pendingAction = ""
+        state.pendingDueMs = 0L
+        state.lastDecision = "Cancelled empty - not all evidence is absent"
+        addHistory("cancel empty", state.lastDecision)
+        logInfo(state.lastDecision)
     }
 }
 
+// Hub cost: in-memory state reads and writes only (was 12 atomicState round trips);
+// device commands unchanged.
 void setOccupied(String reason, Integer confidence = 100, String evidence = "", Boolean forceNotify = false) {
-    atomicState.pendingAction = ""
-    atomicState.pendingDueMs = 0L
+    state.pendingAction = ""
+    state.pendingDueMs = 0L
     unschedule("setEmptyScheduled")
     unschedule("pendingTransitionWatchdog")
 
     def target = outputDevice()
     if (!target) {
-        atomicState.lastDecision = "Cannot set occupied - no application main status target configured"
-        addHistory("error", atomicState.lastDecision)
-        logWarn(atomicState.lastDecision)
+        state.lastDecision = "Cannot set occupied - no application main status target configured"
+        addHistory("error", state.lastDecision)
+        logWarn(state.lastDecision)
         return
     }
 
-    atomicState.suppressNextOutputReportUntil = now() + 5000L
+    suppressOutputEcho("occupied")
     if (!commandOutputOccupied(target)) {
         logWarn("Could not mark main status target occupied. Device may not expose a supported command.")
     }
@@ -1586,53 +1965,55 @@ void setOccupied(String reason, Integer confidence = 100, String evidence = "", 
 
     String previousCommitted = committedOccupancyState()
     Boolean changed = previousCommitted != "occupied"
-    atomicState.currentOccupancy = "occupied"
-    atomicState.currentConfidence = confidence
-    atomicState.lastOverallCommittedState = "occupied"
-    atomicState.lastDecision = "Occupied - ${reason}"
-    atomicState.lastChanged = timestamp()
+    state.currentOccupancy = "occupied"
+    state.currentConfidence = confidence
+    state.lastOverallCommittedState = "occupied"
+    state.lastDecision = "Occupied - ${reason}"
+    state.lastChanged = timestamp()
 
     if (changed) addHistory("home status", "Overall home status: Home")
     notifyOverallStatusChange("occupied", forceNotify, changed)
-    logInfo(atomicState.lastDecision)
+    logInfo(state.lastDecision)
 }
 
+// Hub cost: in-memory state reads and writes only (was 20 atomicState round trips);
+// device commands unchanged.
 void setEmpty(String reason, Integer confidence = 0, String evidence = "", Boolean forceNotify = false) {
-    atomicState.pendingAction = ""
-    atomicState.pendingDueMs = 0L
+    state.pendingAction = ""
+    state.pendingDueMs = 0L
     unschedule("setOccupiedScheduled")
     unschedule("pendingTransitionWatchdog")
 
     if (shouldGuardEmptyCommit(reason, forceNotify)) {
         Map latest = evaluateAllEvidence()
         if (latest.hasConfiguredPresenceSources != true) {
-            atomicState.currentOccupancy = "pending_config"
-            atomicState.currentConfidence = 0
-            atomicState.lastDecision = "Blocked Away - pending user and 3rd party systems configuration"
-            atomicState.lastNotifiedOverallState = ""
+            state.currentOccupancy = "pending_config"
+            state.currentConfidence = 0
+            state.lastDecision = "Blocked Away - pending user and 3rd party systems configuration"
+            state.lastNotifiedOverallState = ""
             addHistory("home status", "Overall away blocked: pending user and 3rd party systems configuration")
-            logInfo(atomicState.lastDecision)
+            logInfo(state.lastDecision)
             return
         }
         if (latest.occupied == true || latest.guestModeActive == true || latest.allAbsent != true) {
             String evidenceText = (latest.bestEvidence ?: latest.summary ?: "presence still detected").toString()
-            atomicState.lastDecision = "Blocked Away - presence still detected: ${evidenceText}"
-            atomicState.lastChanged = timestamp()
+            state.lastDecision = "Blocked Away - presence still detected: ${evidenceText}"
+            state.lastChanged = timestamp()
             addHistory("home status", "Overall away blocked: ${evidenceText}")
-            logInfo(atomicState.lastDecision)
+            logInfo(state.lastDecision)
             return
         }
     }
 
     def target = outputDevice()
     if (!target) {
-        atomicState.lastDecision = "Cannot set empty - no application main status target configured"
-        addHistory("error", atomicState.lastDecision)
-        logWarn(atomicState.lastDecision)
+        state.lastDecision = "Cannot set empty - no application main status target configured"
+        addHistory("error", state.lastDecision)
+        logWarn(state.lastDecision)
         return
     }
 
-    atomicState.suppressNextOutputReportUntil = now() + 5000L
+    suppressOutputEcho("empty")
     if (!commandOutputEmpty(target)) {
         logWarn("Could not mark main status target empty. Device may not expose a supported command.")
     }
@@ -1642,15 +2023,15 @@ void setEmpty(String reason, Integer confidence = 0, String evidence = "", Boole
 
     String previousCommitted = committedOccupancyState()
     Boolean changed = previousCommitted != "empty"
-    atomicState.currentOccupancy = "empty"
-    atomicState.currentConfidence = confidence
-    atomicState.lastOverallCommittedState = "empty"
-    atomicState.lastDecision = "Empty - ${reason}"
-    atomicState.lastChanged = timestamp()
+    state.currentOccupancy = "empty"
+    state.currentConfidence = confidence
+    state.lastOverallCommittedState = "empty"
+    state.lastDecision = "Empty - ${reason}"
+    state.lastChanged = timestamp()
 
     if (changed) addHistory("home status", "Overall home status: Departed")
     notifyOverallStatusChange("empty", forceNotify, changed)
-    logInfo(atomicState.lastDecision)
+    logInfo(state.lastDecision)
 }
 
 Boolean shouldGuardEmptyCommit(String reason, Boolean forceNotify = false) {
@@ -1663,9 +2044,9 @@ Boolean shouldGuardEmptyCommit(String reason, Boolean forceNotify = false) {
 // ---------------- Manual occupancy override ----------------
 
 void forceOverrideHome() {
-    atomicState.manualOverride = "occupied"
-    atomicState.manualOverrideText = "Force Home active since ${timestamp()}"
-    atomicState.pendingAction = ""
+    state.manualOverride = "occupied"
+    state.manualOverrideText = "Force Home active since ${timestamp()}"
+    state.pendingAction = ""
     unschedule("setOccupiedScheduled")
     unschedule("setEmptyScheduled")
     addHistory("manual override", "Force Home override enabled")
@@ -1673,9 +2054,9 @@ void forceOverrideHome() {
 }
 
 void forceOverrideAway() {
-    atomicState.manualOverride = "empty"
-    atomicState.manualOverrideText = "Force Away active since ${timestamp()}"
-    atomicState.pendingAction = ""
+    state.manualOverride = "empty"
+    state.manualOverrideText = "Force Away active since ${timestamp()}"
+    state.pendingAction = ""
     unschedule("setOccupiedScheduled")
     unschedule("setEmptyScheduled")
     addHistory("manual override", "Force Away override enabled")
@@ -1684,16 +2065,16 @@ void forceOverrideAway() {
 
 void removeForceOverride() {
     if (!manualOverrideActive()) {
-        atomicState.lastDecision = "No manual force override to remove"
+        state.lastDecision = "No manual force override to remove"
         addHistory("manual override", "Remove Force pressed - no active override")
         evaluateOccupancy("manual override removal requested")
         return
     }
 
     String previous = manualOverrideStatusText()
-    atomicState.manualOverride = ""
-    atomicState.manualOverrideText = ""
-    atomicState.pendingAction = ""
+    state.manualOverride = ""
+    state.manualOverrideText = ""
+    state.pendingAction = ""
     unschedule("setOccupiedScheduled")
     unschedule("setEmptyScheduled")
     addHistory("manual override", "Force override removed - ${previous}")
@@ -1705,7 +2086,7 @@ Boolean manualOverrideActive() {
 }
 
 String manualOverrideValue() {
-    return (atomicState.manualOverride ?: "").toString().toLowerCase()
+    return (state.manualOverride ?: "").toString().toLowerCase()
 }
 
 String manualOverrideStatusText() {
@@ -1720,29 +2101,29 @@ String manualOverrideStatusText() {
 void startGuestMode() {
     if (masterPresenceStatusConfigured()) createOrUpdateGuestModeChildSwitch()
     Integer hours = guestModeDurationHoursValue()
-    atomicState.guestModeUntil = now() + (hours * 60L * 60L * 1000L)
-    atomicState.guestModeUntilText = formatEpochMs((atomicState.guestModeUntil ?: 0L) as Long)
+    state.guestModeUntil = now() + (hours * 60L * 60L * 1000L)
+    state.guestModeUntilText = formatEpochMs((state.guestModeUntil ?: 0L) as Long)
 
     def gm = guestModeSwitchDevice()
-    atomicState.suppressNextGuestSwitchReportUntil = now() + 5000L
+    suppressGuestSwitchEcho("on")
     try { gm?.on() } catch (Throwable ignored) { }
 
     Integer seconds = Math.max(1, hours * 60 * 60)
     runIn(seconds, "expireGuestMode", [overwrite: true])
 
-    addHistory("guest mode", "Guest Mode started until ${atomicState.guestModeUntilText}")
+    addHistory("guest mode", "Guest Mode started until ${state.guestModeUntilText}")
     notifyAll(guestModeOnNotificationText())
     evaluateOccupancy("Guest Mode started")
 }
 
 void cancelGuestMode() {
     if (masterPresenceStatusConfigured()) createOrUpdateGuestModeChildSwitch()
-    atomicState.guestModeUntil = 0L
-    atomicState.guestModeUntilText = ""
+    state.guestModeUntil = 0L
+    state.guestModeUntilText = ""
     unschedule("expireGuestMode")
 
     def gm = guestModeSwitchDevice()
-    atomicState.suppressNextGuestSwitchReportUntil = now() + 5000L
+    suppressGuestSwitchEcho("off")
     try { gm?.off() } catch (Throwable ignored) { }
 
     addHistory("guest mode", "Guest Mode ended manually")
@@ -1752,11 +2133,11 @@ void cancelGuestMode() {
 
 @SuppressWarnings("unused")
 void expireGuestMode() {
-    atomicState.guestModeUntil = 0L
-    atomicState.guestModeUntilText = ""
+    state.guestModeUntil = 0L
+    state.guestModeUntilText = ""
 
     def gm = guestModeSwitchDevice()
-    atomicState.suppressNextGuestSwitchReportUntil = now() + 5000L
+    suppressGuestSwitchEcho("off")
     try { gm?.off() } catch (Throwable ignored) { }
 
     addHistory("guest mode", "Guest Mode ended - timer expired")
@@ -1765,7 +2146,7 @@ void expireGuestMode() {
 }
 
 Boolean guestModeActive() {
-    Long until = (atomicState.guestModeUntil ?: 0L) as Long
+    Long until = (state.guestModeUntil ?: 0L) as Long
     Boolean timerActive = until && until > now()
     def gm = existingGuestModeSwitchDevice()
     Boolean switchActive = gm && safeCurrentValue(gm, "switch") == "on"
@@ -1894,7 +2275,7 @@ String personOutputDni(String name) {
 
 void syncPersonOutputDevices() {
     try {
-        Map snapshot = (atomicState.personStatusSnapshot ?: [:]) as Map
+        Map snapshot = (state.personStatusSnapshot ?: [:]) as Map
         String prefix = personOutputDniPrefix()
         Map existing = [:]
         (getChildDevices() ?: []).each { d ->
@@ -2017,7 +2398,7 @@ String guestModeChildDni() {
 String guestSwitchCreatedHtml() {
     def gm = existingGuestModeSwitchDevice()
     if (gm) return "<span style='color:green;font-weight:bold;'>Guest Mode child switch: ${html(gm.displayName ?: configuredGuestModeChildName())}.</span>"
-    if (atomicState.masterSetupPending) return "<span style='color:#777;font-weight:bold;'>Guest Mode child switch creation/update is queued.</span>"
+    if (state.masterSetupPending) return "<span style='color:#777;font-weight:bold;'>Guest Mode child switch creation/update is queued.</span>"
     return "<span style='color:#777;'>Guest Mode child switch will be created automatically after the main status target is ready.</span>"
 }
 
@@ -2060,16 +2441,16 @@ void schedulePersonIpTest(Integer index) {
     if (!index || index < 1 || index > personCountValue()) return
     if (!primaryVisibleIpForPerson(index) && !primaryConfiguredIpForPerson(index)) return
 
-    atomicState.pendingPersonIpTestIndex = index
-    atomicState.lastPingScheduled = "Automatic IP test for Person ${index} scheduled"
+    state.pendingPersonIpTestIndex = index
+    state.lastPingScheduled = "Automatic IP test for Person ${index} scheduled"
     runIn(2, "runPendingPersonIpTest", [overwrite: true])
 }
 
 @SuppressWarnings("unused")
 void runPendingPersonIpTest() {
     Integer index = null
-    try { index = (atomicState.pendingPersonIpTestIndex ?: 0) as Integer } catch (Throwable ignored) { index = 0 }
-    atomicState.pendingPersonIpTestIndex = 0
+    try { index = (state.pendingPersonIpTestIndex ?: 0) as Integer } catch (Throwable ignored) { index = 0 }
+    state.pendingPersonIpTestIndex = 0
 
     if (!index || index < 1 || index > personCountValue()) return
     testPersonIp(index)
@@ -2084,13 +2465,13 @@ void testPersonIp(Integer index) {
         return
     }
 
-    Map status = (atomicState.ipStatus ?: [:]) as Map
+    Map status = (state.ipStatus ?: [:]) as Map
     Map current = (status[ip] ?: [:]) as Map
-    atomicState.lastPingStarted = timestamp()
+    state.lastPingStarted = timestamp()
     Map row = pingIpAddress(ip, current)
     status[ip] = row
-    atomicState.ipStatus = status
-    atomicState.lastPingScheduled = "Automatic IP test completed"
+    state.ipStatus = status
+    state.lastPingScheduled = "Automatic IP test completed"
     addHistory("ip", "Automatically tested Person ${index} IP ${ip}: ${row.lastResult}")
     evaluateOccupancy("automatic IP test for Person ${index}")
 }
@@ -2247,13 +2628,13 @@ void copyPersonSettings(Integer fromIndex, Integer toIndex) {
     clearEditPersonSettings(toIndex)
 }
 
-// Keep atomicState.personStatusSnapshot (keyed by "person<index>") aligned with the
+// Keep state.personStatusSnapshot (keyed by "person<index>") aligned with the
 // same index shift copyPersonSettings() performs above. Without this, the person that
 // slides into a deleted slot inherits the deleted/shifted predecessor's stale
 // reportedStatus / candidateStatus, causing the Activity Report to log a phantom
 // Home/Departed transition for the wrong person on the next evaluation.
 void shiftPersonStatusSnapshotOnDelete(Integer deletedIndex, Integer countBeforeDelete) {
-    Map snapshot = (atomicState.personStatusSnapshot ?: [:]) as Map
+    Map snapshot = (state.personStatusSnapshot ?: [:]) as Map
     for (int i = deletedIndex; i < countBeforeDelete; i++) {
         String fromKey = "person${i + 1}"
         String toKey = "person${i}"
@@ -2261,7 +2642,7 @@ void shiftPersonStatusSnapshotOnDelete(Integer deletedIndex, Integer countBefore
         else snapshot.remove(toKey)
     }
     snapshot.remove("person${countBeforeDelete}")
-    atomicState.personStatusSnapshot = snapshot
+    state.personStatusSnapshot = snapshot
 }
 
 void clearPersonSettings(Integer index) {
@@ -2285,7 +2666,7 @@ void initialisePersonCreationState() {
     if (state.personCreationModelInitialised == true) return
 
     Integer count = personCountValue()
-    Map existingMap = (state.personCreatedMap ?: atomicState.personCreatedMap ?: [:]) as Map
+    Map existingMap = (state.personCreatedMap ?: [:]) as Map
     Map createdMap = [:]
 
     for (int i = 1; i <= count; i++) {
@@ -2299,9 +2680,7 @@ void initialisePersonCreationState() {
     }
 
     state.personCreatedMap = createdMap
-    atomicState.personCreatedMap = createdMap
     state.personCreationModelInitialised = true
-    atomicState.personCreationModelInitialised = true
 }
 
 Boolean personHasAnyConfiguration(Integer index) {
@@ -2312,7 +2691,7 @@ Boolean personHasAnyConfiguration(Integer index) {
 }
 
 Boolean personCreatedValue(Integer index) {
-    Map createdMap = (state.personCreatedMap ?: atomicState.personCreatedMap ?: [:]) as Map
+    Map createdMap = (state.personCreatedMap ?: [:]) as Map
     Object value = createdMap[index?.toString()]
     if (value instanceof Boolean) return value
     if (value == null) return false
@@ -2321,16 +2700,15 @@ Boolean personCreatedValue(Integer index) {
 
 void setPersonCreated(Integer index, Boolean created) {
     if (!index) return
-    Map createdMap = (state.personCreatedMap ?: atomicState.personCreatedMap ?: [:]) as Map
+    Map createdMap = (state.personCreatedMap ?: [:]) as Map
     createdMap[index.toString()] = created == true
     state.personCreatedMap = createdMap
-    atomicState.personCreatedMap = createdMap
 }
 
 
 void initialisePersonEditingState() {
     Integer count = personCountValue()
-    Map editingMap = (state.personEditingMap ?: atomicState.personEditingMap ?: [:]) as Map
+    Map editingMap = (state.personEditingMap ?: [:]) as Map
     Boolean changed = false
     for (int i = 1; i <= count; i++) {
         String key = i.toString()
@@ -2339,14 +2717,13 @@ void initialisePersonEditingState() {
             changed = true
         }
     }
-    if (changed || state.personEditingMap == null || atomicState.personEditingMap == null) {
+    if (changed || state.personEditingMap == null) {
         state.personEditingMap = editingMap
-        atomicState.personEditingMap = editingMap
     }
 }
 
 Boolean personEditingValue(Integer index) {
-    Map editingMap = (state.personEditingMap ?: atomicState.personEditingMap ?: [:]) as Map
+    Map editingMap = (state.personEditingMap ?: [:]) as Map
     Object value = editingMap[index?.toString()]
     if (value instanceof Boolean) return value
     if (value == null) return false
@@ -2355,10 +2732,9 @@ Boolean personEditingValue(Integer index) {
 
 void setPersonEditing(Integer index, Boolean editing) {
     if (!index) return
-    Map editingMap = (state.personEditingMap ?: atomicState.personEditingMap ?: [:]) as Map
+    Map editingMap = (state.personEditingMap ?: [:]) as Map
     editingMap[index.toString()] = editing == true
     state.personEditingMap = editingMap
-    atomicState.personEditingMap = editingMap
 }
 
 String personNameInputKey(Integer index) { return personEditingValue(index) ? "editPersonName${index}" : "personName${index}" }
@@ -2429,7 +2805,7 @@ String personSavedSummaryHtml(Integer index) {
     String devName = dev ? (dev.displayName ?: "selected") : "none configured"
     String presenceValue = devValid ? (safeCurrentValue(dev, "presence") ?: "unknown") : ""
     String ip = primaryConfiguredIpForPerson(index)
-    String ipStatus = ip ? ipStatusSummaryHtml(ip, ((atomicState.ipStatus ?: [:]) as Map)[ip] as Map) : "none configured"
+    String ipStatus = ip ? ipStatusSummaryHtml(ip, ((state.ipStatus ?: [:]) as Map)[ip] as Map) : "none configured"
 
     String out = "<div class='pm-table-wrap'><table class='pm-kv-table'>"
     out += rowHtml("Name", name)
@@ -2567,7 +2943,7 @@ String personIpValidationHtml(Integer index) {
 }
 
 String personIpReachabilityHtml(String ip) {
-    Map status = (atomicState.ipStatus ?: [:]) as Map
+    Map status = (state.ipStatus ?: [:]) as Map
     Map row = (status[ip] ?: [:]) as Map
     if (!row?.lastChecked) return "not checked yet"
 
@@ -2646,17 +3022,20 @@ void seedEvidenceTime(dev, String attr) {
     }
 }
 
+// Hub cost: in-memory update of state.evidenceTimes (was a whole-state read and write).
 void updateEvidenceTime(dev, String attr) {
     if (!dev || !attr) return
-    Map times = (atomicState.evidenceTimes ?: [:]) as Map
+    Map times = (state.evidenceTimes ?: [:]) as Map
     times[evidenceKey(dev, attr)] = now()
-    atomicState.evidenceTimes = times
+    state.evidenceTimes = times
 }
 
+// Hub cost: in-memory read of state.evidenceTimes. Called per device per evaluation;
+// before 5.3.0 each call was a whole-state atomicState read.
 Boolean isEvidenceStale(dev, String attr) {
     Long cutoffMs = staleEvidenceHoursValue() * 60L * 60L * 1000L
     if (cutoffMs <= 0L) return false
-    Map times = (atomicState.evidenceTimes ?: [:]) as Map
+    Map times = (state.evidenceTimes ?: [:]) as Map
     Long lastMs = (times[evidenceKey(dev, attr)] ?: 0L) as Long
     if (!lastMs) return false
     return (now() - lastMs) > cutoffMs
@@ -2693,7 +3072,7 @@ void lookupApproximateAddress() {
     try { lon = location?.longitude as Double } catch (Throwable ignored) { }
 
     if (lat == null || lon == null) {
-        atomicState.approximateAddressStatus = "Hub location coordinates are not configured."
+        state.approximateAddressStatus = "Hub location coordinates are not configured."
         return
     }
 
@@ -2704,11 +3083,11 @@ void lookupApproximateAddress() {
         timeout: 15
     ]
 
-    atomicState.approximateAddressStatus = "Looking up..."
+    state.approximateAddressStatus = "Looking up..."
     try {
         asynchttpGet("handleApproximateAddressResponse", params)
     } catch (Throwable t) {
-        atomicState.approximateAddressStatus = "Lookup failed to start: ${safeMessage(t.message)}"
+        state.approximateAddressStatus = "Lookup failed to start: ${safeMessage(t.message)}"
     }
 }
 
@@ -2716,7 +3095,7 @@ void lookupApproximateAddress() {
 void handleApproximateAddressResponse(response, data) {
     try {
         if (response?.hasError()) {
-            atomicState.approximateAddressStatus = "Lookup failed: ${safeMessage(response.getErrorMessage())}"
+            state.approximateAddressStatus = "Lookup failed: ${safeMessage(response.getErrorMessage())}"
             logWarn("Approximate address lookup failed: ${response.getErrorMessage()}")
             return
         }
@@ -2724,13 +3103,13 @@ void handleApproximateAddressResponse(response, data) {
         Map address = (json?.address ?: [:]) as Map
         String composed = composeApproximateAddress(address)
         if (composed) {
-            atomicState.approximateAddress = composed
-            atomicState.approximateAddressStatus = "Looked up at ${timestamp()}"
+            state.approximateAddress = composed
+            state.approximateAddressStatus = "Looked up at ${timestamp()}"
         } else {
-            atomicState.approximateAddressStatus = "Lookup returned no usable address."
+            state.approximateAddressStatus = "Lookup returned no usable address."
         }
     } catch (Throwable t) {
-        atomicState.approximateAddressStatus = "Could not parse lookup response: ${safeMessage(t.message)}"
+        state.approximateAddressStatus = "Could not parse lookup response: ${safeMessage(t.message)}"
         logWarn("Approximate address lookup parse error: ${safeMessage(t.message)}")
     }
 }
@@ -2750,14 +3129,14 @@ String composeApproximateAddress(Map address) {
 // Overall Status row above it line up in the same auto-width label column.
 String approximateAddressHtml() {
     if (!(showApproximateAddress == true)) return ""
-    String addr = (atomicState.approximateAddress ?: "").toString()
+    String addr = (state.approximateAddress ?: "").toString()
     if (!addr) return "<span style='color:#777;'>not run yet - use Advanced Configuration.</span>"
     return html(addr)
 }
 
 String approximateAddressStatusHtml() {
-    String addr = (atomicState.approximateAddress ?: "").toString()
-    String status = (atomicState.approximateAddressStatus ?: "").toString()
+    String addr = (state.approximateAddress ?: "").toString()
+    String status = (state.approximateAddressStatus ?: "").toString()
     String out = "<div style='font-size:0.9em'>"
     out += "Current: ${addr ? html(addr) : 'none looked up yet'}<br/>"
     if (status) out += "Status: ${html(status)}"
@@ -3026,7 +3405,7 @@ String applicationChildSwitchSummaryHtml() {
 
 String guestModeMainTimerHtml() {
     Integer hours = guestModeDurationHoursValue()
-    Long until = (atomicState.guestModeUntil ?: 0L) as Long
+    Long until = (state.guestModeUntil ?: 0L) as Long
     String durationText = "${hours} hour${hours == 1 ? '' : 's'}"
     String timerText = ""
     if (until && until > now()) {
@@ -3102,7 +3481,7 @@ String statusTelemetryDesktopHtml(List peopleForStatus, List houseDevices, Boole
         String effective = effectivePersonStatusHtml(p)
         String geo = dev ? homeDepartedFromPresenceHtml(safeCurrentValue(dev, "presence") ?: "unknown", isEvidenceStale(dev, "presence")) : ""
         String ip = (p.ips ?: []) ? (p.ips[0] ?: "").toString() : ""
-        String ipCell = ip ? "${html(ip)} - ${lanIpPresenceHtml(ip, ((atomicState.ipStatus ?: [:]) as Map)[ip] as Map, manualSingleSweepIp)}" : ""
+        String ipCell = ip ? "${html(ip)} - ${lanIpPresenceHtml(ip, ((state.ipStatus ?: [:]) as Map)[ip] as Map, manualSingleSweepIp)}" : ""
         out += dataRow([html(p.name ?: ""), effective, geo, ipCell])
     }
 
@@ -3129,7 +3508,7 @@ String statusTelemetryMobileHtml(List peopleForStatus, List houseDevices, Boolea
         String effective = effectivePersonStatusHtml(p)
         String geo = dev ? homeDepartedFromPresenceHtml(safeCurrentValue(dev, "presence") ?: "unknown", isEvidenceStale(dev, "presence")) : "<span class='pm-muted'>none configured</span>"
         String ip = (p.ips ?: []) ? (p.ips[0] ?: "").toString() : ""
-        String ipCell = ip ? "${html(ip)} - ${lanIpPresenceHtml(ip, ((atomicState.ipStatus ?: [:]) as Map)[ip] as Map, manualSingleSweepIp)}" : "<span class='pm-muted'>none configured</span>"
+        String ipCell = ip ? "${html(ip)} - ${lanIpPresenceHtml(ip, ((state.ipStatus ?: [:]) as Map)[ip] as Map, manualSingleSweepIp)}" : "<span class='pm-muted'>none configured</span>"
 
         out += "<div class='pm-card'>"
         out += "<div class='pm-card-title'>${html(p.name ?: '')}</div>"
@@ -3160,7 +3539,7 @@ String overallStatusHtml(Map result) {
     if (override == "occupied") return "<span style='color:green;font-weight:bold;'>Home (FORCED)</span>"
     if (override == "empty") return "<span style='color:red;font-weight:bold;'>Away (FORCED)</span>"
 
-    Long until = (atomicState.guestModeUntil ?: 0L) as Long
+    Long until = (state.guestModeUntil ?: 0L) as Long
     if (guestModeActive()) {
         if (until && until > now()) return "<span style='color:#1a5cff;font-weight:bold;'>Guest Mode until ${html(formatEpochMsShort(until))}</span>"
         return "<span style='color:#1a5cff;font-weight:bold;'>Guest Mode active</span>"
@@ -3170,7 +3549,7 @@ String overallStatusHtml(Map result) {
         return "<span style='color:#777;font-weight:bold;'>Pending user and 3rd party systems configuration</span>"
     }
 
-    String pending = (atomicState.pendingAction ?: "").toString().toLowerCase()
+    String pending = (state.pendingAction ?: "").toString().toLowerCase()
     String value = summaryOccupancyValue(result)
     if (value == "occupied") {
         if (pending == "empty") return "<span style='color:green;font-weight:bold;'>Home</span> <span style='color:#777;font-weight:bold;'>(Away pending - ${html(pendingDelayRemainingText('departure'))})</span>"
@@ -3204,7 +3583,7 @@ String pendingDelayRemainingText(String delayLabel) {
 }
 
 Long pendingDueMsValue() {
-    try { return ((atomicState.pendingDueMs ?: 0L) as Long) } catch (Throwable ignored) { return 0L }
+    try { return ((state.pendingDueMs ?: 0L) as Long) } catch (Throwable ignored) { return 0L }
 }
 
 String formatDurationMmSs(Long totalSeconds) {
@@ -3261,8 +3640,10 @@ String lanIpPresenceHtml(String ip, Map row, Boolean manualSingleSweepIp = false
     return html(resultText)
 }
 
+// Hub cost: one in-memory read and one write of state.personStatusSnapshot; adds a
+// history row only on a reported change.
 void recordUserStatusChanges(Map result) {
-    Map previous = (atomicState.personStatusSnapshot ?: [:]) as Map
+    Map previous = (state.personStatusSnapshot ?: [:]) as Map
     Map next = [:]
     Long nowMs = now()
     Integer departureHoldSeconds = userDepartureReportHoldSeconds()
@@ -3323,7 +3704,7 @@ void recordUserStatusChanges(Map result) {
         ]
     }
 
-    atomicState.personStatusSnapshot = next
+    state.personStatusSnapshot = next
 }
 
 Integer userDepartureReportHoldSeconds() {
@@ -3340,8 +3721,9 @@ Long longValue(Object value, Long fallback = 0L) {
     return fallback
 }
 
+// Hub cost: one in-memory read and one write of state.thirdPartyStatusSnapshot.
 void recordThirdPartyStatusChanges(Map result) {
-    Map previous = (atomicState.thirdPartyStatusSnapshot ?: [:]) as Map
+    Map previous = (state.thirdPartyStatusSnapshot ?: [:]) as Map
     Map next = [:]
 
     ((result?.household?.providers ?: []) as List).each { Map provider ->
@@ -3361,7 +3743,7 @@ void recordThirdPartyStatusChanges(Map result) {
         }
     }
 
-    atomicState.thirdPartyStatusSnapshot = next
+    state.thirdPartyStatusSnapshot = next
 }
 
 String deviceHistoryKey(dev) {
@@ -3370,7 +3752,7 @@ String deviceHistoryKey(dev) {
 }
 
 String activityReportHtml() {
-    List history = reportableHistoryRows((atomicState.history ?: []) as List)
+    List history = reportableHistoryRows(historyRows())
     if (!history) return responsiveUiCssHtml() + "No report events recorded yet."
 
     String out = responsiveUiCssHtml()
@@ -3443,8 +3825,10 @@ Long historyRowTimeMs(Map row) {
 // slot. Narrow, known limitation - not fixed here, same root cause as the
 // personStatusSnapshot reindex-on-delete elsewhere in this file, just not
 // retroactive to old rows.
-List<Map> personHomeIntervalsMs(String dedupeKey) {
-    List<Map> timed = ((atomicState.history ?: []) as List).findAll { Map row ->
+// rows: the decoded history (historyRows()), passed in so a report decodes it once
+// rather than once per person.
+List<Map> personHomeIntervalsMs(String dedupeKey, List<Map> rows = null) {
+    List<Map> timed = (rows != null ? rows : historyRows()).findAll { Map row ->
         (row.type ?: "") == "user status" && (row.dedupeKey ?: "") == dedupeKey
     }.collect { Map row ->
         [row: row, ms: historyRowTimeMs(row)]
@@ -3506,12 +3890,13 @@ Map presenceReportData() {
 
     Integer dayCount = presenceReportDayCount()
     Long nowMs = now()
-    Map snapshot = (atomicState.personStatusSnapshot ?: [:]) as Map
+    Map snapshot = (state.personStatusSnapshot ?: [:]) as Map
 
     Map<String, List<Map>> intervalsByKey = [:]
+    List<Map> rows = historyRows()
     people.each { Map p ->
         String key = "person${p.index}"
-        List<Map> intervals = personHomeIntervalsMs(key)
+        List<Map> intervals = personHomeIntervalsMs(key, rows)
 
         // Self-heal: if this person is definitely Home right now (per the live
         // snapshot) but nothing in their reconstructed intervals actually covers
@@ -3643,7 +4028,7 @@ String presenceReportCsvLinkHtml(List<Map> people, List<Map> visibleRows, Map<St
 
 String decisionDetailHtml() {
     Map result = evaluateAllEvidence()
-    Map ipMap = (atomicState.ipStatus ?: [:]) as Map
+    Map ipMap = (state.ipStatus ?: [:]) as Map
     def output = null
     try { output = outputDevice() } catch (Throwable ignored) { }
     def gm = existingGuestModeSwitchDevice()
@@ -3651,28 +4036,28 @@ String decisionDetailHtml() {
     String out = responsiveUiCssHtml()
     out += "<b>Decision detail</b><br/>"
     out += "<div class='pm-table-wrap'><table class='pm-kv-table'>"
-    out += rowHtml("Current occupancy", atomicState.currentOccupancy ?: "unknown")
+    out += rowHtml("Current occupancy", state.currentOccupancy ?: "unknown")
     out += rowHtml("Last committed occupancy", committedOccupancyState())
-    out += rowHtml("Confidence", "${atomicState.currentConfidence ?: 0}%")
+    out += rowHtml("Confidence", "${state.currentConfidence ?: 0}%")
     out += rowHtml("Main status target", output ? output.displayName : "not configured")
     out += rowHtml("Manual override", manualOverrideStatusText())
     out += rowHtml("Guest Mode", guestModeActive() ? "active" : "inactive")
     out += rowHtml("Guest Mode switch", gm ? "${gm.displayName} = ${safeCurrentValue(gm, 'switch') ?: 'unknown'}" : "not configured")
-    out += rowHtml("Guest Mode timer", atomicState.guestModeUntilText ?: "not active")
-    out += rowHtml("Pending action", atomicState.pendingAction ?: "none")
-    out += rowHtml("Pending schedule", atomicState.pendingScheduleStatus ?: "")
-    out += rowHtml("Last ping scheduled", atomicState.lastPingScheduled ?: "")
-    out += rowHtml("Evidence watchdog schedule", atomicState.evidenceWatchdogScheduleStatus ?: "")
-    out += rowHtml("Presence subscriptions", atomicState.presenceSubscriptionSummary ?: "none")
-    out += rowHtml("Switch subscriptions", atomicState.switchSubscriptionSummary ?: "none")
-    out += rowHtml("Last evidence event", atomicState.lastEvidenceEvent ?: "none")
-    out += rowHtml("Last subscription refresh", atomicState.lastSubscriptionRefresh ?: "")
-    out += rowHtml("Last decision", atomicState.lastDecision ?: "")
-    out += rowHtml("Last changed", atomicState.lastChanged ?: "")
-    out += rowHtml("Last evaluation", atomicState.lastEvaluation ?: "")
+    out += rowHtml("Guest Mode timer", state.guestModeUntilText ?: "not active")
+    out += rowHtml("Pending action", state.pendingAction ?: "none")
+    out += rowHtml("Pending schedule", state.pendingScheduleStatus ?: "")
+    out += rowHtml("Last ping scheduled", state.lastPingScheduled ?: "")
+    out += rowHtml("Evidence watchdog schedule", state.evidenceWatchdogScheduleStatus ?: "")
+    out += rowHtml("Presence subscriptions", state.presenceSubscriptionSummary ?: "none")
+    out += rowHtml("Switch subscriptions", state.switchSubscriptionSummary ?: "none")
+    out += rowHtml("Last evidence event", state.lastEvidenceEvent ?: "none")
+    out += rowHtml("Last subscription refresh", state.lastSubscriptionRefresh ?: "")
+    out += rowHtml("Last decision", state.lastDecision ?: "")
+    out += rowHtml("Last changed", state.lastChanged ?: "")
+    out += rowHtml("Last evaluation", state.lastEvaluation ?: "")
     out += rowHtml("Notification devices", notificationDeviceSummaryText())
-    out += rowHtml("Last notification", atomicState.lastNotificationText ? "${atomicState.lastNotificationText} at ${atomicState.lastNotificationTime ?: ''}" : "none")
-    out += rowHtml("Last notification attempt", atomicState.lastNotificationAttemptText ? "${atomicState.lastNotificationAttemptText} at ${atomicState.lastNotificationAttemptTime ?: ''}; devices=${atomicState.lastNotificationAttemptDevices ?: 0}; accepted=${atomicState.lastNotificationAcceptedCount ?: 0}${atomicState.lastNotificationFailure ? '; error=' + atomicState.lastNotificationFailure : ''}" : "none")
+    out += rowHtml("Last notification", state.lastNotificationText ? "${state.lastNotificationText} at ${state.lastNotificationTime ?: ''}" : "none")
+    out += rowHtml("Last notification attempt", state.lastNotificationAttemptText ? "${state.lastNotificationAttemptText} at ${state.lastNotificationAttemptTime ?: ''}; devices=${state.lastNotificationAttemptDevices ?: 0}; accepted=${state.lastNotificationAcceptedCount ?: 0}${state.lastNotificationFailure ? '; error=' + state.lastNotificationFailure : ''}" : "none")
     out += rowHtml("Evidence summary", result.summary ?: "")
     out += "</table></div><br/>"
 
@@ -3748,10 +4133,10 @@ String summaryOccupancyValue(Map result) {
 }
 
 String committedOccupancyState() {
-    String committed = (atomicState.lastOverallCommittedState ?: "").toString().toLowerCase()
+    String committed = (state.lastOverallCommittedState ?: "").toString().toLowerCase()
     if (committed in ["occupied", "empty"]) return committed
 
-    String current = (atomicState.currentOccupancy ?: "unknown").toString().toLowerCase()
+    String current = (state.currentOccupancy ?: "unknown").toString().toLowerCase()
     if (current in ["occupied", "empty"]) return current
     return "unknown"
 }
@@ -3764,9 +4149,9 @@ void scheduleEvaluationIfSummaryOutOfSync(Map result) {
     else if (result?.allAbsent == true) desired = "empty"
     if (!desired) return
 
-    String current = (atomicState.currentOccupancy ?: "unknown").toString().toLowerCase()
+    String current = (state.currentOccupancy ?: "unknown").toString().toLowerCase()
     if (current != desired) {
-        atomicState.lastDecision = "Evaluation queued from status summary - live evidence indicates ${desired}"
+        state.lastDecision = "Evaluation queued from status summary - live evidence indicates ${desired}"
         runIn(1, "evaluateFromSchedule", [overwrite: true])
     }
 }
@@ -3838,20 +4223,86 @@ String dataRowFixed(List cols, List widths) {
 // suppress each other's real Home/Departed transition, so the adjacent-duplicate
 // check below also requires the dedupeKey to match. Callers that do not pass one
 // keep the original text-only behaviour.
+//
+// 5.3.0: rows are stored in state.historyLog as compact strings (see
+// encodeHistoryRow()) rather than maps; the stored rows and the dedupe rule are the same.
+// Hub cost: reads the newest row only (decodes one string) and writes the capped list
+// back into the already-loaded state. Called only when a reportable status changes,
+// not on every evaluation.
 void addHistory(String type, String message, String dedupeKey = null) {
     String safeType = safeMessage(type)
     String safeMsg = safeMessage(message)
     if (!isReportableHistoryRow([type: safeType, message: safeMsg])) return
+    // A button can add a row before the first evaluation after an upgrade; convert the
+    // old history first so it is not skipped by the migration's historyLog check.
+    migrateStateStore()
 
-    String key = (dedupeKey?.toString()?.trim()) ? safeMessage(dedupeKey.toString()) : safeMsg
+    String key = historyKeyText((dedupeKey?.toString()?.trim()) ? safeMessage(dedupeKey.toString()) : safeMsg)
 
-    List history = (atomicState.history ?: []) as List
-    Map latest = history ? (history[0] as Map) : [:]
-    String latestKey = (latest.containsKey("dedupeKey") ? latest.dedupeKey : latest.message ?: "").toString()
+    List history = (state.historyLog ?: []) as List
+    Map latest = history ? decodeHistoryRow(history[0]) : [:]
+    String latestKey = (latest.dedupeKey ?: "").toString()
     if ((latest.type ?: "") == safeType && (latest.message ?: "") == safeMsg && latestKey == key) return
 
-    history.add(0, [time: timestamp(), timeMs: now(), type: safeType, message: safeMsg, dedupeKey: key])
-    atomicState.history = history.take(historyLimitValue())
+    history.add(0, encodeHistoryRow(now(), safeType, safeMsg, key))
+    state.historyLog = history.take(historyLimitValue())
+}
+
+// ---------------- Compact history rows (5.3.0) ----------------
+// The Activity Report history was the bulk of the app's state: up to 500 rows of
+// [time, timeMs, type, message, dedupeKey] maps, about 125 bytes each. Each row is now
+// one string, "<timeMs>|<type code>|<dedupe key>|<message>", about 45 bytes. The
+// display time is formatted from timeMs with the same format and time zone timestamp()
+// used to write it; the dedupe key is left blank when it equals the message, which is
+// what addHistory() uses when no key is given. Messages never contain line breaks
+// (safeMessage()), and the message is the last field, so a "|" inside it is safe.
+
+Map historyTypeCodes() {
+    return [
+        "initialised": "i", "person": "p", "user status": "u", "home status": "h",
+        "manual override": "m", "third party status": "t", "guest mode": "g"
+    ]
+}
+
+Map historyTypeNames() {
+    Map names = [:]
+    historyTypeCodes().each { k, v -> names[v] = k }
+    return names
+}
+
+// Dedupe keys are compared after this, on both the stored and the incoming side, so
+// a "|" in a device name cannot break the row format.
+String historyKeyText(String key) {
+    return (key ?: "").toString().replace("|", "/")
+}
+
+String encodeHistoryRow(Long timeMs, String type, String message, String dedupeKey) {
+    String typeText = (type ?: "").toString()
+    String code = (historyTypeCodes()[typeText] ?: typeText.replace("|", "/")).toString()
+    String msg = (message ?: "").toString()
+    String key = historyKeyText(dedupeKey)
+    if (key == historyKeyText(msg)) key = ""
+    return "${timeMs != null ? timeMs : ''}|${code}|${key}|${msg}".toString()
+}
+
+// Returns the row as the map shape the reports have always used.
+Map decodeHistoryRow(Object raw) {
+    if (raw instanceof Map) return raw as Map
+    String text = (raw ?: "").toString()
+    String[] parts = text.split("\\|", 4)
+    if (parts.length < 4) return [:]
+    Long ms = null
+    try { ms = parts[0] ? Long.parseLong(parts[0]) : null } catch (Throwable ignored) { ms = null }
+    String type = (historyTypeNames()[parts[1]] ?: parts[1]).toString()
+    String message = parts[3]
+    String key = parts[2] ?: historyKeyText(message)
+    return [time: formatEpochMs(ms), timeMs: ms, type: type, message: message, dedupeKey: key]
+}
+
+// Hub cost: decodes every stored row; used only when a report page renders.
+List<Map> historyRows() {
+    migrateStateStore()
+    return ((state.historyLog ?: []) as List).collect { decodeHistoryRow(it) }.findAll { it }
 }
 
 List reportableHistoryRows(List history) {
@@ -3913,8 +4364,9 @@ String historyTypeLabel(String type) {
 // show 00:00 for them indefinitely. Re-seed a fresh "Home" anchor immediately for
 // everyone currently Home so the report has something to build on going forward.
 void clearHistory() {
-    atomicState.history = []
-    Map snapshot = (atomicState.personStatusSnapshot ?: [:]) as Map
+    migrateStateStore()
+    state.historyLog = []
+    Map snapshot = (state.personStatusSnapshot ?: [:]) as Map
     personProfiles().each { Map p ->
         String key = "person${p.index}"
         def entry = snapshot[key]
@@ -3929,14 +4381,16 @@ Integer historyLimitValue() {
 
 // ---------------- Notification and utility ----------------
 
-void notifyOverallStatusChange(String state, Boolean forceNotify = false, Boolean stateChanged = false) {
-    String normalised = (state ?: "").toString().toLowerCase()
+void notifyOverallStatusChange(String occupancyState, Boolean forceNotify = false, Boolean stateChanged = false) {
+    // Parameter renamed from "state" in 5.3.0: it shadowed the app's state map,
+    // which this function now reads and writes in place of atomicState.
+    String normalised = (occupancyState ?: "").toString().toLowerCase()
     if (!(normalised in ["occupied", "empty"])) return
 
     String override = manualOverrideValue()
     Boolean forced = (override == normalised)
     String notificationKey = "${normalised}:${forced ? 'forced' : 'normal'}"
-    String lastKey = (atomicState.lastNotifiedOverallState ?: "").toString()
+    String lastKey = (state.lastNotifiedOverallState ?: "").toString()
     Boolean notificationStateChanged = lastKey != notificationKey
 
     if (!forceNotify && !stateChanged && !notificationStateChanged) {
@@ -3948,17 +4402,17 @@ void notifyOverallStatusChange(String state, Boolean forceNotify = false, Boolea
     Integer sentCount = notifyAll(message)
 
     if (sentCount > 0) {
-        atomicState.lastNotifiedOverallState = notificationKey
-        atomicState.lastNotificationText = message
-        atomicState.lastNotificationTime = timestamp()
+        state.lastNotifiedOverallState = notificationKey
+        state.lastNotificationText = message
+        state.lastNotificationTime = timestamp()
         logInfo("Overall status notification sent: ${message} to ${sentCount} device(s)")
     } else {
         logWarn("Overall status changed to ${normalised}, but no notification device accepted the message '${message}'. Check Notification Configuration and use Test Notification.")
     }
 }
 
-String occupancyNotificationText(String state) {
-    String value = (state ?: "").toString().toLowerCase()
+String occupancyNotificationText(String occupancyState) {
+    String value = (occupancyState ?: "").toString().toLowerCase()
     String override = manualOverrideValue()
     Boolean forced = (override == value)
     if (value == "occupied") return forced ? "Occupied (Forced)" : "Occupied"
@@ -3967,9 +4421,9 @@ String occupancyNotificationText(String state) {
 }
 
 String guestModeOnNotificationText() {
-    String untilText = (atomicState.guestModeUntilText ?: "").toString()
+    String untilText = (state.guestModeUntilText ?: "").toString()
     if (untilText) return "Guest Mode on until ${untilText}"
-    Long until = (atomicState.guestModeUntil ?: 0L) as Long
+    Long until = (state.guestModeUntil ?: 0L) as Long
     if (until && until > 0L) return "Guest Mode on until ${formatEpochMs(until)}"
     return "Guest Mode on until planned time"
 }
@@ -3978,28 +4432,29 @@ void sendTestNotification() {
     String msg = "Presence Manager test notification"
     Integer sentCount = notifyAll(msg)
     if (sentCount > 0) {
-        atomicState.lastNotificationText = msg
-        atomicState.lastNotificationTime = timestamp()
+        state.lastNotificationText = msg
+        state.lastNotificationTime = timestamp()
         logInfo("Test notification sent to ${sentCount} device(s)")
     } else {
         logWarn("Test notification was triggered, but no notification device accepted it. Check the selected Notification devices.")
     }
 }
 
+// Hub cost: in-memory writes of the notification diagnostics (were 7 atomicState writes).
 Integer notifyAll(String message) {
     String msg = safeMessage(message)
     List devices = asList(notificationDevices).findAll { it }
     Integer sentCount = 0
     List failures = []
 
-    atomicState.lastNotificationAttemptText = msg
-    atomicState.lastNotificationAttemptTime = timestamp()
-    atomicState.lastNotificationAttemptDevices = devices.size()
-    atomicState.lastNotificationAcceptedCount = 0
-    atomicState.lastNotificationFailure = ""
+    state.lastNotificationAttemptText = msg
+    state.lastNotificationAttemptTime = timestamp()
+    state.lastNotificationAttemptDevices = devices.size()
+    state.lastNotificationAcceptedCount = 0
+    state.lastNotificationFailure = ""
 
     if (!devices) {
-        atomicState.lastNotificationFailure = "No notification devices selected"
+        state.lastNotificationFailure = "No notification devices selected"
         logWarn("Notification requested but no notification devices are selected: ${msg}")
         return 0
     }
@@ -4015,8 +4470,8 @@ Integer notifyAll(String message) {
         }
     }
 
-    atomicState.lastNotificationAcceptedCount = sentCount
-    atomicState.lastNotificationFailure = failures.join(" | ").take(300)
+    state.lastNotificationAcceptedCount = sentCount
+    state.lastNotificationFailure = failures.join(" | ").take(300)
     return sentCount
 }
 
