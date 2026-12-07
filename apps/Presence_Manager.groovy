@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.3
+ * Version: 5.3.4
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.3" }
+String appVersionText() { return "5.3.4" }
 
 def installed() {
     initialiseState()
@@ -1329,8 +1329,14 @@ Map pingIpAddress(String ip, Map existingRow = [:]) {
         // (a phone that is out) gets one ping per sweep; the failure count and departure delay still decide Away as before.
         // HAI measured 5.3.2 at 3.4 s a run, mostly unanswered pings waiting out their timeouts.
         // Hub cost: one ping per address per sweep, except pingCount pings for an address that has just stopped answering.
-        boolean wasReachable = ((existingRow ?: [:]).lastResult ?: '') == 'reachable'
-        if (parsed.reachable != true && wanted > 1 && wasReachable) {
+        // 5.3.4: also while the address still counts as home (fewer misses than the failure threshold). 5.3.3 gave a
+        // phone one ping per sweep after a single missed sweep, so a sleeping phone that drops some pings while it is home
+        // ran up its failure count and showed departures and arrivals that never happened. Only an address already past
+        // the threshold (counted away) drops to one ping per sweep.
+        Map prev = (existingRow ?: [:]) as Map
+        boolean wasReachable = (prev.lastResult ?: '') == 'reachable'
+        boolean stillHome = ((prev.failureCount ?: 0) as Integer) < ipFailureThresholdValue()
+        if (parsed.reachable != true && wanted > 1 && (wasReachable || stillHome)) {
             pingData = hubitat.helper.NetworkUtils.ping(ip, wanted - 1)
             raw = pingData?.toString() ?: ""
             parsed = parsePingOutcome(pingData, raw)
