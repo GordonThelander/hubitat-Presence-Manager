@@ -1,7 +1,7 @@
 /*
  * Presence Manager
  * Namespace: Hubitat Integrations
- * Version: 5.3.4
+ * Version: 5.3.5
  * See git log for the detailed per-version changelog; non-obvious behaviour is
  * documented inline at the relevant code rather than repeated here.
  *
@@ -46,7 +46,7 @@ preferences {
 // Single source of truth for the version shown on Advanced Configuration - keep in
 // sync with the header comment above and packageManifest.json's "version" field
 // when bumping (same three-way sync this project already requires for those two).
-String appVersionText() { return "5.3.4" }
+String appVersionText() { return "5.3.5" }
 
 def installed() {
     initialiseState()
@@ -563,6 +563,16 @@ def advancedConfigPage(params = null) {
                 input "pingNowBtn", "button", title: "Ping now", submitOnChange: true
             }
 
+            section("<b>Arrival hints (optional)</b>") {
+                // Same reason as Third Party Services above: the guidance sits in its own paragraph before the picker.
+                paragraph "Opening one of these doors makes Presence Manager check the phones of anyone who is away on the network straight away, instead of waiting for the next IP check. A door never marks anyone present by itself: only a phone that answers does, so a door opened on the way out changes nothing. Needs IP addresses set for the people. Checks at most once a minute."
+                input "arrivalHintContacts", "capability.contactSensor",
+                    title: "Doors that hint someone may be arriving (check now)",
+                    multiple: true,
+                    required: false,
+                    submitOnChange: true
+            }
+
             section("<b>Approximate address (optional)</b>") {
                 paragraph "Reverse-geocodes the hub's configured home coordinates via OpenStreetMap's free Nominatim service and shows a street-level approximation near Overall Status on the main page. Sends those coordinates to OpenStreetMap each time you look it up. Off by default, and never looked up automatically - use the button below."
                 input "showApproximateAddress", "bool",
@@ -767,6 +777,9 @@ void subscribeEvidenceDevices() {
     }
 
     subscribeOutputDeviceChanges()
+
+    // Arrival hints (5.3.5): only the doors selected, and only their opening. Cleared setting, no subscription.
+    asList(arrivalHintContacts).each { dev -> subscribe(dev, "contact.open", arrivalHintHandler) }
 
     def gm = existingGuestModeSwitchDevice()
     if (gm) {
@@ -1231,7 +1244,7 @@ void runPingChecks() {
     state.lastPingStarted = timestamp()
     // Holds off ensurePingScheduleNotStuck while the sweep runs: allow each address its full timeout.
     state.nextPingDueMs = now() + 60000L + (ips.size() * pingCountValue() * 5000L)
-    state.pingSweep = [ips: ips, i: 0, status: [:]]
+    state.pingSweep = [ips: ips, i: 0, status: [:], t: now()]
     runPingStep()
 }
 
@@ -1251,11 +1264,12 @@ void runPingStep() {
         i++
     }
     if (i < ips.size()) {
-        state.pingSweep = [ips: ips, i: i, status: done]
+        state.pingSweep = [ips: ips, i: i, status: done, t: sweep.t, hint: sweep.hint]
         runInMillis(200, "runPingStep", [overwrite: true])
         return
     }
     state.remove("pingSweep")
+    if (sweep.hint) { finishArrivalHintSweep(done, sweep.hint.toString()); return }
     // A departure confirmation (5.3.4) may have pinged an address after this sweep did; keep the newer row.
     Map current = (state.ipStatus ?: [:]) as Map
     done.keySet().toList().each { k ->
@@ -1266,6 +1280,54 @@ void runPingStep() {
     state.ipStatus = done
     evaluateOccupancy("IP check", false)
     scheduleNextPing()
+}
+
+// ---------------- Arrival hints (5.3.5) ----------------
+// A door opening means "look now", not "someone is home". It starts a short sweep of only the addresses of people who
+// are not home, on the same one-address-per-execution steps as the scheduled check, and adds no evidence or score of its
+// own: only a phone that answers marks its person home, through the normal IP evidence. The regular schedule is not
+// touched: the hint never calls runPingChecks or scheduleNextPing, and never changes nextPingDueMs.
+// - A sweep already running (scheduled or hint, started under 2 minutes ago) covers it: the hint is ignored.
+// - A scheduled sweep that starts while a hint sweep runs replaces it (it pings everyone anyway).
+// - Departure confirmation (5.3.4) is unaffected: its person still counts as home, so is not in the hint sweep, and
+//   the hint's results are merged keeping whichever row was pinged last, as the scheduled sweep does.
+// State: state.lastArrivalHintMs (one number) plus the existing state.pingSweep while the hint sweep runs.
+// Hub cost: one tiny execution per door opening; while someone is away, at most one sweep per 60 s of door activity,
+// each one ping per away address (an address that was not answering gets one ping) and one evaluation. Nothing reads
+// every device, rule or app.
+
+Long arrivalHintMinGapMs() { return 60000L }
+
+void arrivalHintHandler(evt) {
+    Long nowMs = now()
+    if (nowMs - longValue(state.lastArrivalHintMs, 0L) < arrivalHintMinGapMs()) return
+    Map running = state.pingSweep instanceof Map ? (Map) state.pingSweep : null
+    if (running != null && nowMs - longValue(running.t, 0L) < 120000L) return
+    Map snapshot = (state.personStatusSnapshot ?: [:]) as Map
+    List<String> ips = []
+    personProfiles().each { Map p ->
+        def snap = snapshot["person${p.index}"]
+        Boolean home = (snap instanceof Map) && ((Map) snap).liveStatus == "Home"
+        if (!home) ips.addAll((p.ips ?: []) as List)
+    }
+    ips = ips.unique()
+    if (!ips) return
+    state.lastArrivalHintMs = nowMs
+    String door = (evt?.device?.displayName ?: "a door").toString()
+    logInfo("Arrival hint: ${door} opened; checking ${ips.size()} away address(es) now")
+    state.pingSweep = [ips: ips, i: 0, status: [:], t: nowMs, hint: door]
+    runPingStep()
+}
+
+// Merge the hint sweep's rows into ipStatus (it pinged only some addresses), keeping whichever row is newer.
+void finishArrivalHintSweep(Map done, String door) {
+    Map merged = new LinkedHashMap((Map) (state.ipStatus ?: [:]))
+    done.each { k, d ->
+        Map c = merged[k] instanceof Map ? (Map) merged[k] : null
+        if (!(c && d instanceof Map && longValue(c.lastCheckedMs, 0L) > longValue(((Map) d).lastCheckedMs, 0L))) merged[k] = d
+    }
+    state.ipStatus = merged
+    evaluateOccupancy("arrival hint: ${door} opened", false)
 }
 
 void runManualDashboardRefresh() {

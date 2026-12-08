@@ -20,6 +20,7 @@ If you already have one presence sensor per person and it "just works," you may 
 | Person-based presence | Tracks up to 10 named people using Hubitat mobile geolocation presence, an optional local IP address per person, or both. |
 | Third-party services | Accepts virtual switches or compatible inputs from Google Home, Alexa, SmartThings and similar integrations as supplementary household evidence. Reliability of these varies by platform - see note below. |
 | Conservative departure logic | Treats positive evidence as Home immediately, but applies configurable failure thresholds and departure delays before committing Away. |
+| Arrival hints (optional) | Doors you choose, such as a garage or front door, make the app check away people's phones on the network the moment one opens, instead of waiting for the next IP check. A door never marks anyone present on its own; only a phone that answers does. |
 | Guest Mode | Keeps the household occupied for a timed period when visitors are present, even when normal person evidence is absent. |
 | Unified output | Drives an app-created child device or an existing writable switch / presence device, so it plugs into Rule Machine, dashboards, or anything else that reads a switch or presence sensor. |
 | Reporting and diagnostics | An Activity Report of every decision made, a per-person Presence Report (90 day window, CSV export) showing hours home per day, manual refresh/force controls, and a Diagnostic Mode page showing the exact evidence, score and reasoning behind the current decision. |
