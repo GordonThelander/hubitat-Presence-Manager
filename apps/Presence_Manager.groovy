@@ -1338,6 +1338,9 @@ void startArrivalHintRound(String door, int round, List<String> ips) {
         return
     }
     state.pingSweep = [ips: ips, i: 0, status: [:], t: nowMs, hint: door, round: round]
+    // The next look is scheduled now, not when this one finishes, so the chain carries on even if a scheduled sweep
+    // takes this one over. Each look re-reads who is away and stops when nobody is.
+    scheduleArrivalHintFollowUp(door, round)
     // Deferred, so the door event itself returns at once instead of waiting on the first ping.
     runInMillis(1, "runPingStep", [overwrite: true])
 }
@@ -1365,7 +1368,6 @@ void finishArrivalHintSweep(Map done, String door, int round) {
     }
     state.ipStatus = merged
     evaluateOccupancy("IP check after ${door} opened", false)
-    scheduleArrivalHintFollowUp(door, round)
 }
 
 void runManualDashboardRefresh() {
